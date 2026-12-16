@@ -20,6 +20,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -74,6 +76,8 @@ fun FullPlayerSheet(
     syncedTrack: TrackItem?,
     lyrics: LyricsResult?,
     isLoadingLyrics: Boolean,
+    isCastingOrExternal: Boolean,
+    activeDeviceLabel: String,
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
@@ -81,6 +85,7 @@ fun FullPlayerSheet(
     onSeekTo: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeatMode: () -> Unit,
+    onOpenDevices: () -> Unit,
     onDownloadClick: (TrackItem) -> Unit,
     onAddToPlaylist: (TrackItem) -> Unit,
     onEditCover: (TrackItem) -> Unit,
@@ -115,16 +120,29 @@ fun FullPlayerSheet(
                     )
                 }
                 Text(
-                    text = if (track.isDownloaded) "OFFLINE" else "",
+                    text = if (isCastingOrExternal) activeDeviceLabel else if (track.isDownloaded) "OFFLINE" else "",
                     style = MaterialTheme.typography.labelMedium,
-                    color = PegoGreen
+                    color = PegoGreen,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                    textAlign = TextAlign.Center
                 )
-                IconButton(onClick = { showLyrics = !showLyrics }) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lyrics,
-                        contentDescription = "Letras",
-                        tint = if (showLyrics) PegoGreen else PegoTextSecondary
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onOpenDevices) {
+                        Icon(
+                            imageVector = if (isCastingOrExternal) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                            contentDescription = "Conectar dispositivo",
+                            tint = if (isCastingOrExternal) PegoGreen else PegoTextSecondary
+                        )
+                    }
+                    IconButton(onClick = { showLyrics = !showLyrics }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lyrics,
+                            contentDescription = "Letras",
+                            tint = if (showLyrics) PegoGreen else PegoTextSecondary
+                        )
+                    }
                 }
             }
 

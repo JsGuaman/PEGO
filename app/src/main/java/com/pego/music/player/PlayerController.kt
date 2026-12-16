@@ -294,6 +294,35 @@ class PlayerController(
         if (controller.isPlaying) controller.pause() else controller.play()
     }
 
+    fun pause() {
+        mediaController?.pause()
+    }
+
+    fun resume() {
+        mediaController?.play()
+    }
+
+    /**
+     * Updates UI queue & current track while casting remotely (DLNA) without playing local audio.
+     */
+    fun selectTrackForRemoteCast(track: TrackItem, queue: List<TrackItem> = listOf(track)) {
+        val effectiveQueue = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
+        currentQueue = effectiveQueue
+        trackById = effectiveQueue.associateBy { it.id }
+        mediaController?.pause()
+        _uiState.update {
+            it.copy(
+                currentTrack = track,
+                queue = effectiveQueue,
+                isPlaying = false,
+                isBuffering = false,
+                positionMs = 0L,
+                durationMs = track.durationSeconds * 1000L,
+                errorMessage = null
+            )
+        }
+    }
+
     fun seekTo(positionMs: Long) {
         mediaController?.seekTo(positionMs)
         _uiState.update { it.copy(positionMs = positionMs) }

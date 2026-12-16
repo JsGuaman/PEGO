@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -40,7 +42,10 @@ import com.pego.music.ui.theme.PegoTextSecondary
 @Composable
 fun MiniPlayer(
     playbackState: PlaybackUiState,
+    isCastingOrExternal: Boolean,
+    activeDeviceLabel: String,
     onTogglePlayPause: () -> Unit,
+    onOpenDevices: () -> Unit,
     onExpand: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -102,13 +107,21 @@ fun MiniPlayer(
                         modifier = Modifier.fillMaxWidth()
                     )
                     Text(
-                        text = track.artist,
+                        text = if (isCastingOrExternal) activeDeviceLabel else track.artist,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PegoTextSecondary,
+                        color = if (isCastingOrExternal) PegoGreen else PegoTextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                IconButton(onClick = onOpenDevices) {
+                    Icon(
+                        imageVector = if (isCastingOrExternal) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                        contentDescription = "Conectar dispositivo",
+                        tint = if (isCastingOrExternal) PegoGreen else PegoTextSecondary
                     )
                 }
 

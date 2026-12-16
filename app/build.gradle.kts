@@ -13,10 +13,19 @@ android {
         applicationId = "com.pego.music"
         minSdk = 24
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.7"
+        versionCode = 11
+        versionName = "0.3.1-rust"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    testOptions {
+        unitTests.all {
+            it.systemProperty(
+                "java.library.path",
+                "${rootDir}/pego-core/target/release"
+            )
+        }
     }
 
     signingConfigs {
@@ -102,9 +111,9 @@ dependencies {
     implementation(libs.kotlinx.coroutines.guava)
 
     implementation(libs.newpipe.extractor)
-    implementation(libs.jaudiotagger)
 
     testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
 }

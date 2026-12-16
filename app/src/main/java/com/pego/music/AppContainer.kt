@@ -11,6 +11,7 @@ import com.pego.music.data.metadata.LyricsRepository
 import com.pego.music.data.metadata.MetadataEnricher
 import com.pego.music.data.recommend.RecommendationEngine
 import com.pego.music.data.tagger.AudioTagger
+import com.pego.music.player.CastDeviceManager
 import com.pego.music.player.PlayerController
 import okhttp3.OkHttpClient
 
@@ -28,4 +29,5 @@ class AppContainer(context: Context) {
     val audioTrimmer = AudioTrimmer(appContext)
     val downloadOrchestrator = DownloadOrchestrator(appContext, database.pegoDao())
     val playerController = PlayerController(appContext, extractorRepo)
+    val castDeviceManager = CastDeviceManager(appContext, extractorRepo)
 }

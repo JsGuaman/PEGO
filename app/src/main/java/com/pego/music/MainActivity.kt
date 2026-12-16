@@ -41,6 +41,7 @@ import com.pego.music.domain.model.TrackItem
 import com.pego.music.ui.PegoViewModel
 import com.pego.music.ui.components.AddToPlaylistDialog
 import com.pego.music.ui.components.ArtistSheet
+import com.pego.music.ui.components.ConnectDeviceSheet
 import com.pego.music.ui.components.CreatePlaylistDialog
 import com.pego.music.ui.components.EditCoverDialog
 import com.pego.music.ui.components.FullPlayerSheet
@@ -79,6 +80,7 @@ class MainActivity : ComponentActivity() {
                     mutableIntStateOf(if (initialSharedUrl != null) 1 else 0)
                 }
                 var showFullPlayer by remember { mutableStateOf(false) }
+                var showConnectDevices by remember { mutableStateOf(false) }
                 var trackForPlaylist by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForTrim by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForCover by remember { mutableStateOf<TrackItem?>(null) }
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
                 val searchState by viewModel.mergedSearchState.collectAsState()
                 val playbackState by viewModel.playbackState.collectAsState()
+                val castState by viewModel.castState.collectAsState()
                 val currentSyncedTrack by viewModel.currentSyncedTrack.collectAsState()
                 val downloadedTracks by viewModel.downloadedTracks.collectAsState()
                 val activeDownloads by viewModel.activeDownloads.collectAsState()
@@ -128,7 +131,10 @@ class MainActivity : ComponentActivity() {
                         Column {
                             MiniPlayer(
                                 playbackState = playbackState,
+                                isCastingOrExternal = castState.isRemoteOrExternal,
+                                activeDeviceLabel = castState.activeDeviceLabel,
                                 onTogglePlayPause = viewModel::togglePlayPause,
+                                onOpenDevices = { showConnectDevices = true },
                                 onExpand = { showFullPlayer = true }
                             )
                             NavigationBar(containerColor = PegoSurface) {
@@ -271,6 +277,8 @@ class MainActivity : ComponentActivity() {
                         syncedTrack = synced,
                         lyrics = lyrics,
                         isLoadingLyrics = isLoadingLyrics,
+                        isCastingOrExternal = castState.isRemoteOrExternal,
+                        activeDeviceLabel = castState.activeDeviceLabel,
                         onDismiss = { showFullPlayer = false },
                         onTogglePlayPause = viewModel::togglePlayPause,
                         onNext = viewModel::playNext,
@@ -278,6 +286,7 @@ class MainActivity : ComponentActivity() {
                         onSeekTo = viewModel::seekTo,
                         onToggleShuffle = viewModel::toggleShuffle,
                         onCycleRepeatMode = viewModel::cycleRepeatMode,
+                        onOpenDevices = { showConnectDevices = true },
                         onDownloadClick = viewModel::downloadSingleTrack,
                         onAddToPlaylist = { trackForPlaylist = it },
                         onEditCover = {
@@ -309,6 +318,19 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (showConnectDevices) {
+                    ConnectDeviceSheet(
+                        state = castState,
+                        onDismiss = { showConnectDevices = false },
+                        onRefreshScan = viewModel::scanCastDevices,
+                        onSelectPhone = viewModel::disconnectDlnaToPhone,
+                        onOpenBluetoothAlexaSwitcher = {
+                            viewModel.openAudioOutputSwitcher(this@MainActivity)
+                        },
+                        onSelectDlnaDevice = viewModel::connectToDlnaDevice
+                    )
+                }
+
                 trackForTrim?.let { target ->
                     val syncedTarget = savedTracksMap[target.id] ?: target
                     TrimAudioDialog(
@@ -333,6 +355,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshAudioOutputs()
     }
 
     override fun onNewIntent(intent: Intent) {

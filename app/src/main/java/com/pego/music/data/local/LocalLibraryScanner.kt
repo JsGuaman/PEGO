@@ -7,13 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.pego.music.core.nativebridge.PegoRustCore
 import com.pego.music.data.metadata.TitleCleaner
-import com.pego.music.data.tagger.AudioTagger
 import com.pego.music.domain.model.DownloadStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.jaudiotagger.audio.AudioFileIO
-import org.jaudiotagger.tag.FieldKey
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -289,26 +288,22 @@ class LocalLibraryScanner(
         var durationSec = fallbackDurationSec
 
         runCatching {
-            AudioTagger.ensureAndroidMode()
-            val audioFile = AudioFileIO.read(file)
-            val tag = audioFile.tag
-            if (tag != null) {
-                tag.getFirst(FieldKey.TITLE).takeIf { it.isNotBlank() }?.let { title = it }
-                tag.getFirst(FieldKey.ARTIST).takeIf { it.isNotBlank() }?.let { artist = it }
-                tag.getFirst(FieldKey.ALBUM).takeIf { it.isNotBlank() }?.let { album = it }
-                tag.getFirst(FieldKey.YEAR).takeIf { it.isNotBlank() }?.let { year = it }
-                tag.getFirst(FieldKey.LYRICS).takeIf { it.isNotBlank() }?.let { lyrics = it }
-
-                val artBytes = tag.firstArtwork?.binaryData
-                if (artBytes != null && artBytes.isNotEmpty()) {
-                    val coverDir = File(context.filesDir, "covers").apply { mkdirs() }
-                    val coverOut = File(coverDir, "${id}.jpg")
-                    coverOut.writeBytes(artBytes)
+            val coverDir = File(context.filesDir, "covers").apply { mkdirs() }
+            val coverOut = File(coverDir, "${id}.jpg")
+            val jsonStr = PegoRustCore.nativeReadAudioTagsJson(file.absolutePath, coverOut.absolutePath)
+            if (jsonStr != null) {
+                val obj = JSONObject(jsonStr)
+                obj.optString("title", "").takeIf { it.isNotBlank() }?.let { title = it }
+                obj.optString("artist", "").takeIf { it.isNotBlank() }?.let { artist = it }
+                obj.optString("album", "").takeIf { it.isNotBlank() }?.let { album = it }
+                obj.optString("year", "").takeIf { it.isNotBlank() }?.let { year = it }
+                obj.optString("lyrics", "").takeIf { it.isNotBlank() && it != "null" }?.let { lyrics = it }
+                if (obj.optBoolean("hasCover", false) && coverOut.exists() && coverOut.length() > 0L) {
                     coverUriString = coverOut.toURI().toString()
                 }
-            }
-            if (durationSec <= 0L) {
-                durationSec = audioFile.audioHeader?.trackLength?.toLong()?.coerceAtLeast(0L) ?: 0L
+                if (durationSec <= 0L) {
+                    durationSec = obj.optLong("durationSeconds", 0L).coerceAtLeast(0L)
+                }
             }
         }
 

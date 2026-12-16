@@ -2,24 +2,17 @@ package com.pego.music.data.tagger
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.pego.music.core.nativebridge.PegoRustCore
 import com.pego.music.domain.model.EnrichedMetadata
 import com.pego.music.domain.model.TrackItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.jaudiotagger.audio.AudioFileIO
-import org.jaudiotagger.tag.FieldKey
-import org.jaudiotagger.tag.TagOptionSingleton
-import org.jaudiotagger.tag.images.Artwork
-import org.jaudiotagger.tag.images.ArtworkFactory
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -29,16 +22,12 @@ data class SavedAudioResult(
     val localFilePath: String?
 )
 
+/**
+ * Audio tagger powered by pure-Rust `pego_core::audio_tagger` (lofty) for fast, crash-free
+ * MP4/M4A metadata + cover artwork embedding, paired with thin Android MediaStore export I/O.
+ */
 class AudioTagger(private val context: Context) {
 
-    init {
-        ensureAndroidMode()
-    }
-
-    /**
-     * Embeds ID3/MP4 metadata + square album art into [tempAudioFile] using JAudiotagger,
-     * then exports the final .m4a file to public Music/PEGO/ storage.
-     */
     suspend fun tagAndSaveM4a(
         tempAudioFile: File,
         coverFile: File?,
@@ -50,10 +39,6 @@ class AudioTagger(private val context: Context) {
         exportToMusicDirectory(tempAudioFile, safeName, metadata)
     }
 
-    /**
-     * Replaces the embedded cover art (or updates trimmed audio) for an already-downloaded track,
-     * preserving existing tags and persisting a local cover file in app filesDir.
-     */
     suspend fun retagAndReplaceAudio(
         track: TrackItem,
         sourceAudioFile: File,
@@ -123,12 +108,17 @@ class AudioTagger(private val context: Context) {
         } ?: return null
 
         try {
-            val jAudioBytes = runCatching {
-                ensureAndroidMode()
-                AudioFileIO.read(localSource).tag?.firstArtwork?.binaryData
-            }.getOrNull()?.takeIf { it.isNotEmpty() }
+            val out = File(context.cacheDir, "extracted_cover_${track.id}.jpg")
+            if (out.exists()) out.delete()
 
-            val artBytes = jAudioBytes ?: runCatching {
+            val rustJson = runCatching {
+                PegoRustCore.nativeReadAudioTagsJson(localSource.absolutePath, out.absolutePath)
+            }.getOrNull()
+            if (rustJson != null && out.exists() && out.length() > 0L) {
+                return out
+            }
+
+            val mmrBytes = runCatching {
                 val mmr = MediaMetadataRetriever()
                 try {
                     mmr.setDataSource(localSource.absolutePath)
@@ -138,9 +128,8 @@ class AudioTagger(private val context: Context) {
                 }
             }.getOrNull()?.takeIf { it.isNotEmpty() }
 
-            if (artBytes != null) {
-                val out = File(context.cacheDir, "extracted_cover_${track.id}.jpg")
-                out.writeBytes(artBytes)
+            if (mmrBytes != null) {
+                out.writeBytes(mmrBytes)
                 return out
             }
             return null
@@ -149,10 +138,6 @@ class AudioTagger(private val context: Context) {
         }
     }
 
-    /**
-     * Safely attempts to embed [coverFile] (and current track tags) into an existing local .m4a
-     * without ever creating duplicate files if Scoped Storage denies write access.
-     */
     suspend fun tryEmbedCoverInExistingTrack(track: TrackItem, coverFile: File): Boolean =
         withContext(Dispatchers.IO) {
             if (!coverFile.exists() || coverFile.length() == 0L) return@withContext false
@@ -174,11 +159,8 @@ class AudioTagger(private val context: Context) {
                 val tagged = applyTags(tempAudio, coverFile, metadata)
                 if (!tagged || tempAudio.length() <= 0L) return@withContext false
 
-                // Sanity-check that the resulting file still reads cleanly before overwriting
                 val verified = runCatching {
-                    ensureAndroidMode()
-                    val check = AudioFileIO.read(tempAudio)
-                    check.tag?.firstArtwork?.binaryData?.isNotEmpty() == true
+                    PegoRustCore.nativeHasEmbeddedCover(tempAudio.absolutePath)
                 }.getOrDefault(false)
                 if (!verified) return@withContext false
 
@@ -228,69 +210,18 @@ class AudioTagger(private val context: Context) {
         metadata: EnrichedMetadata,
         lyricsText: String? = null
     ): Boolean {
+        val coverPath = coverFile?.takeIf { it.exists() && it.length() > 0L }?.absolutePath.orEmpty()
         return runCatching {
-            ensureAndroidMode()
-            val audioFile = AudioFileIO.read(audioFileTarget)
-            val tag = audioFile.tagOrCreateAndSetDefault
-            if (metadata.title.isNotBlank()) tag.setField(FieldKey.TITLE, metadata.title)
-            if (metadata.artist.isNotBlank()) tag.setField(FieldKey.ARTIST, metadata.artist)
-            if (metadata.album.isNotBlank()) tag.setField(FieldKey.ALBUM, metadata.album)
-            if (metadata.year.isNotBlank()) tag.setField(FieldKey.YEAR, metadata.year)
-            if (!lyricsText.isNullOrBlank()) tag.setField(FieldKey.LYRICS, lyricsText)
-
-            if (coverFile != null && coverFile.exists() && coverFile.length() > 0L) {
-                val artwork = buildAndroidArtwork(coverFile)
-                if (artwork != null) {
-                    tag.deleteArtworkField()
-                    tag.setField(artwork)
-                }
-            }
-            audioFile.commit()
-            true
+            PegoRustCore.nativeWriteAudioTags(
+                audioPath = audioFileTarget.absolutePath,
+                coverPath = coverPath,
+                title = metadata.title,
+                artist = metadata.artist,
+                album = metadata.album,
+                year = metadata.year,
+                lyricsText = lyricsText.orEmpty()
+            )
         }.getOrDefault(false)
-    }
-
-    /**
-     * Builds JAudiotagger Artwork without calling javax.imageio.ImageIO (which crashes on Android).
-     * Normalizes non-JPEG/PNG images (e.g., WebP) into JPEG so MP4 covr atoms stay universally readable.
-     */
-    private fun buildAndroidArtwork(coverFile: File): Artwork? {
-        return runCatching {
-            val rawBytes = coverFile.readBytes()
-            if (rawBytes.isEmpty()) return@runCatching null
-
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-
-            val (finalBytes, mimeType) = when (bounds.outMimeType) {
-                "image/jpeg" -> rawBytes to "image/jpeg"
-                "image/png" -> rawBytes to "image/png"
-                else -> {
-                    val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                        ?: return@runCatching null
-                    val baos = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
-                    bitmap.recycle()
-                    baos.toByteArray() to "image/jpeg"
-                }
-            }
-
-            ArtworkFactory.getNew().apply {
-                binaryData = finalBytes
-                this.mimeType = mimeType
-                pictureType = 3
-                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-                    width = bounds.outWidth
-                    height = bounds.outHeight
-                }
-            }
-        }.getOrNull()
-    }
-
-    companion object {
-        fun ensureAndroidMode() {
-            TagOptionSingleton.getInstance().setAndroid(true)
-        }
     }
 
     private fun overwriteOrExportTrack(

@@ -7,9 +7,8 @@
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
 
-## Rules for JAudiotagger (ignores desktop AWT references on Android)
--keep class org.jaudiotagger.** { *; }
--dontwarn org.jaudiotagger.**
--dontwarn java.awt.**
--dontwarn javax.imageio.**
--dontwarn javax.swing.**
+## Rules for PEGO Rust JNI bridge (prevent R8 from renaming/stripping native symbols)
+-keep class com.pego.music.core.nativebridge.PegoRustCore { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

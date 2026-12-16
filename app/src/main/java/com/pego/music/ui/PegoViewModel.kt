@@ -1,5 +1,6 @@
 package com.pego.music.ui
 
+import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -20,6 +21,8 @@ import com.pego.music.domain.model.LocalPlaylist
 import com.pego.music.domain.model.LyricsResult
 import com.pego.music.domain.model.PlaylistPreview
 import com.pego.music.domain.model.TrackItem
+import com.pego.music.player.CastUiState
+import com.pego.music.player.DlnaDevice
 import com.pego.music.player.PlaybackUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -113,7 +116,23 @@ class PegoViewModel(
     private var lyricsJob: Job? = null
     private var searchGeneration = 0L
 
-    val playbackState: StateFlow<PlaybackUiState> = container.playerController.uiState
+    val castState: StateFlow<CastUiState> = container.castDeviceManager.uiState
+
+    val playbackState: StateFlow<PlaybackUiState> = combine(
+        container.playerController.uiState,
+        container.castDeviceManager.uiState
+    ) { player, cast ->
+        if (cast.activeDlnaDevice != null) {
+            player.copy(
+                isPlaying = cast.isDlnaPlaying,
+                isBuffering = cast.isConnecting,
+                positionMs = cast.dlnaPositionMs,
+                durationMs = if (cast.dlnaDurationMs > 0L) cast.dlnaDurationMs else player.durationMs
+            )
+        } else {
+            player
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PlaybackUiState())
 
     val allSavedTracksMap: StateFlow<Map<String, TrackItem>> = dao.observeAllTracks()
         .map { list -> list.associate { it.id to it.toDomain() } }
@@ -768,21 +787,122 @@ class PegoViewModel(
         }
     }
 
-    // --- Playback Controls (Sequential / Shuffle / Repeat) ---
+    // --- Playback Controls (Sequential / Shuffle / Repeat + DLNA Cast Routing) ---
 
     fun playTrack(track: TrackItem, queue: List<TrackItem> = listOf(track)) {
         val synced = allSavedTracksMap.value[track.id] ?: track
         val syncedQueue = queue.map { allSavedTracksMap.value[it.id] ?: it }
-        container.playerController.playTrack(synced, syncedQueue)
-        loadLyricsFor(synced)
+        val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
+        if (activeDlna != null) {
+            container.playerController.selectTrackForRemoteCast(synced, syncedQueue)
+            loadLyricsFor(synced)
+            viewModelScope.launch {
+                val ok = container.castDeviceManager.castTrackToDevice(activeDlna, synced)
+                if (!ok) {
+                    _uiMessage.value = "Error al transmitir a ${activeDlna.name}"
+                }
+            }
+        } else {
+            container.playerController.playTrack(synced, syncedQueue)
+            loadLyricsFor(synced)
+        }
     }
 
-    fun togglePlayPause() = container.playerController.togglePlayPause()
-    fun playNext() = container.playerController.playNext()
-    fun playPrevious() = container.playerController.playPrevious()
-    fun seekTo(posMs: Long) = container.playerController.seekTo(posMs)
+    fun togglePlayPause() {
+        if (container.castDeviceManager.uiState.value.activeDlnaDevice != null) {
+            container.castDeviceManager.toggleDlnaPlayPause()
+        } else {
+            container.playerController.togglePlayPause()
+        }
+    }
+
+    fun playNext() {
+        val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
+        if (activeDlna != null) {
+            val state = container.playerController.uiState.value
+            val queue = state.queue
+            if (queue.isEmpty()) return
+            val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }.coerceAtLeast(0)
+            val nextTrack = if (state.shuffleEnabled && queue.size > 1) {
+                queue.filterIndexed { idx, _ -> idx != currentIdx }.random()
+            } else {
+                queue[(currentIdx + 1) % queue.size]
+            }
+            playTrack(nextTrack, queue)
+        } else {
+            container.playerController.playNext()
+        }
+    }
+
+    fun playPrevious() {
+        val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
+        if (activeDlna != null) {
+            val state = container.playerController.uiState.value
+            val queue = state.queue
+            if (queue.isEmpty()) return
+            val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }.coerceAtLeast(0)
+            val prevTrack = queue[if (currentIdx - 1 >= 0) currentIdx - 1 else queue.lastIndex]
+            playTrack(prevTrack, queue)
+        } else {
+            container.playerController.playPrevious()
+        }
+    }
+
+    fun seekTo(posMs: Long) {
+        if (container.castDeviceManager.uiState.value.activeDlnaDevice != null) {
+            container.castDeviceManager.seekDlnaTo(posMs)
+        } else {
+            container.playerController.seekTo(posMs)
+        }
+    }
+
     fun toggleShuffle() = container.playerController.toggleShuffle()
     fun cycleRepeatMode() = container.playerController.cycleRepeatMode()
+
+    // --- Device Connect / Casting (Bluetooth-Alexa Output + Rust DLNA/UPnP) ---
+
+    fun scanCastDevices() = container.castDeviceManager.scanDlnaDevices()
+
+    fun refreshAudioOutputs() = container.castDeviceManager.refreshSystemOutputs()
+
+    fun openAudioOutputSwitcher(activityContext: Context) {
+        container.castDeviceManager.openSystemAudioOutputSwitcher(activityContext)
+    }
+
+    fun connectToDlnaDevice(device: DlnaDevice) {
+        val currentTrack = playbackState.value.currentTrack
+        val currentQueue = playbackState.value.queue
+        container.playerController.pause()
+        if (currentTrack != null) {
+            val synced = allSavedTracksMap.value[currentTrack.id] ?: currentTrack
+            container.playerController.selectTrackForRemoteCast(
+                synced,
+                currentQueue.ifEmpty { listOf(synced) }
+            )
+            viewModelScope.launch {
+                val ok = container.castDeviceManager.castTrackToDevice(device, synced)
+                _uiMessage.value = if (ok) {
+                    "Transmitiendo a ${device.name}"
+                } else {
+                    "No se pudo conectar con ${device.name}"
+                }
+            }
+        } else {
+            container.castDeviceManager.selectDlnaDevice(device)
+            _uiMessage.value = "Conectado a ${device.name}. Elige una canción para transmitir."
+        }
+    }
+
+    fun disconnectDlnaToPhone() {
+        val currentTrack = playbackState.value.currentTrack
+        val currentQueue = playbackState.value.queue
+        val wasPlaying = container.castDeviceManager.uiState.value.isDlnaPlaying
+        container.castDeviceManager.disconnectDlna()
+        if (currentTrack != null && wasPlaying) {
+            container.playerController.playTrack(currentTrack, currentQueue.ifEmpty { listOf(currentTrack) })
+        }
+        _uiMessage.value = "Reproduciendo en este teléfono"
+    }
 
     fun loadLyricsFor(track: TrackItem) {
         lyricsJob?.cancel()

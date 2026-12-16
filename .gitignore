@@ -21,3 +21,4 @@ build/
 PEGOLogoV3.jpg
 .env
 .env.*
+pego-core/target/
