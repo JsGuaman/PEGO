@@ -6,6 +6,7 @@ pub mod lyrics;
 pub mod metadata_enricher;
 pub mod recommendations;
 pub mod title_cleaner;
+pub mod voice_command;
 pub mod youtube_url;
 
 use serde::{Deserialize, Serialize};

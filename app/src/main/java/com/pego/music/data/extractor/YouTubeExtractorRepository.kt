@@ -1,10 +1,12 @@
 package com.pego.music.data.extractor
 
+import com.pego.music.core.network.OkHttpDownloader
 import com.pego.music.data.metadata.TitleCleaner
 import com.pego.music.domain.model.PlaylistPreview
 import com.pego.music.domain.model.TrackItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
@@ -18,6 +20,7 @@ class YouTubeExtractorRepository {
     private data class CachedStreams(
         val downloadUrl: String,
         val fastStreamUrl: String,
+        val candidateStreamUrls: List<String>,
         val relatedTracks: List<TrackItem>,
         val cachedAtMs: Long
     )
@@ -103,13 +106,68 @@ class YouTubeExtractorRepository {
      * Resolves a lightweight, fast-buffering audio URL (96-160 kbps M4A/Opus preferred)
      * for instant streaming playback of non-downloaded songs.
      */
-    suspend fun resolveFastStreamingAudioUrl(videoUrl: String): String = withContext(Dispatchers.IO) {
-        val cached = streamCache[videoUrl]
-        if (cached != null && System.currentTimeMillis() - cached.cachedAtMs < STREAM_CACHE_TTL_MS) {
-            return@withContext cached.fastStreamUrl
+    suspend fun resolveFastStreamingAudioUrl(videoUrl: String): String =
+        resolveStreamingAudioUrl(videoUrl = videoUrl, attempt = 0)
+
+    /**
+     * Multi-attempt self-healing stream resolver:
+     * - attempt == 0: fast path returning cached/primary direct audio URL
+     * - attempt == 1: tries alternate audio codecs/itags (e.g., Opus/WebM vs M4A) verified via Range probe
+     * - attempt >= 2: purges cache, fetches fresh StreamInfo tokens, and probes candidates for HTTP 200/206
+     */
+    suspend fun resolveStreamingAudioUrl(videoUrl: String, attempt: Int = 0): String =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val cached = streamCache[videoUrl]?.takeIf { now - it.cachedAtMs < STREAM_CACHE_TTL_MS }
+
+            if (attempt == 0 && cached != null) {
+                return@withContext cached.fastStreamUrl
+            }
+
+            if (attempt == 1 && cached != null && cached.candidateStreamUrls.size > 1) {
+                for (candidate in cached.candidateStreamUrls.drop(1)) {
+                    if (isStreamUrlReachable(candidate)) {
+                        return@withContext candidate
+                    }
+                }
+            }
+
+            // Force fresh StreamInfo extraction to obtain non-expired signatures/tokens
+            streamCache.remove(videoUrl)
+            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+            val fresh = cacheFromStreamInfo(videoUrl, info)
+
+            if (attempt == 0) {
+                return@withContext fresh.fastStreamUrl
+            }
+
+            for (candidate in fresh.candidateStreamUrls) {
+                if (isStreamUrlReachable(candidate)) {
+                    return@withContext candidate
+                }
+            }
+            fresh.fastStreamUrl
         }
-        val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-        cacheFromStreamInfo(videoUrl, info).fastStreamUrl
+
+    fun invalidateStreamCache(videoUrl: String) {
+        if (videoUrl.isNotBlank()) {
+            streamCache.remove(videoUrl)
+        }
+    }
+
+    private fun isStreamUrlReachable(url: String): Boolean {
+        if (!url.startsWith("http")) return false
+        return runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", OkHttpDownloader.USER_AGENT)
+                .header("Range", "bytes=0-1")
+                .get()
+                .build()
+            OkHttpDownloader.getInstance().client.newCall(req).execute().use { resp ->
+                resp.code == 200 || resp.code == 206
+            }
+        }.getOrDefault(false)
     }
 
     suspend fun getRelatedTracks(videoUrl: String): List<TrackItem> = withContext(Dispatchers.IO) {
@@ -162,9 +220,11 @@ class YouTubeExtractorRepository {
         }
 
     private fun cacheFromStreamInfo(videoUrl: String, info: StreamInfo): CachedStreams {
+        val candidates = buildOrderedStreamingUrls(info)
         val downloadUrl = selectBestM4aUrl(info.audioStreams)
+            ?: candidates.firstOrNull()
             ?: throw IllegalStateException("No se encontraron streams de audio para $videoUrl")
-        val fastUrl = selectFastStreamingUrl(info.audioStreams) ?: downloadUrl
+        val fastUrl = candidates.firstOrNull() ?: downloadUrl
         val related = info.relatedItems
             .filterIsInstance<StreamInfoItem>()
             .filter { it.duration in 45..600 }
@@ -173,6 +233,7 @@ class YouTubeExtractorRepository {
         val entry = CachedStreams(
             downloadUrl = downloadUrl,
             fastStreamUrl = fastUrl,
+            candidateStreamUrls = candidates.ifEmpty { listOf(fastUrl) },
             relatedTracks = related,
             cachedAtMs = System.currentTimeMillis()
         )
@@ -181,25 +242,47 @@ class YouTubeExtractorRepository {
         return entry
     }
 
+    private fun buildOrderedStreamingUrls(info: StreamInfo): List<String> {
+        val directAudio = info.audioStreams
+            .filter { it.isUrl && it.content.startsWith("http") }
+
+        val ordered = mutableListOf<String>()
+        // 1. Balanced M4A (90-165 kbps)
+        directAudio
+            .filter { it.format == MediaFormat.M4A && it.averageBitrate in 90..165 }
+            .sortedByDescending { it.averageBitrate }
+            .forEach { ordered.add(it.content) }
+        // 2. Balanced WebM / Opus (90-165 kbps) — great fallback if M4A itag returns 403
+        directAudio
+            .filter { it.format != MediaFormat.M4A && it.averageBitrate in 90..165 }
+            .sortedByDescending { it.averageBitrate }
+            .forEach { ordered.add(it.content) }
+        // 3. Remaining direct M4A streams
+        directAudio
+            .filter { it.format == MediaFormat.M4A }
+            .sortedByDescending { it.averageBitrate }
+            .forEach { ordered.add(it.content) }
+        // 4. Remaining direct audio streams
+        directAudio
+            .sortedByDescending { it.averageBitrate }
+            .forEach { ordered.add(it.content) }
+        // 5. Progressive muxed video+audio fallback as last resort
+        info.videoStreams
+            .filter { it.isUrl && it.content.startsWith("http") }
+            .sortedBy { it.height }
+            .forEach { ordered.add(it.content) }
+
+        return ordered.distinct()
+    }
+
     private fun selectBestM4aUrl(audioStreams: List<AudioStream>): String? {
-        val directStreams = audioStreams.filter { it.isUrl }
-        val pool = directStreams.ifEmpty { audioStreams }
+        val directStreams = audioStreams.filter { it.isUrl && it.content.startsWith("http") }
+        val pool = directStreams.ifEmpty { audioStreams.filter { it.content.startsWith("http") } }
         return pool
             .filter { it.format == MediaFormat.M4A }
             .maxByOrNull { it.averageBitrate }
             ?.content
             ?: pool.maxByOrNull { it.averageBitrate }?.content
-    }
-
-    private fun selectFastStreamingUrl(audioStreams: List<AudioStream>): String? {
-        val directStreams = audioStreams.filter { it.isUrl }
-        val pool = directStreams.ifEmpty { audioStreams }
-        // Prefer 96-160 kbps streams so initial buffering completes almost instantaneously
-        val balanced = pool.filter { it.averageBitrate in 90..165 }
-        return balanced.firstOrNull { it.format == MediaFormat.M4A }?.content
-            ?: balanced.maxByOrNull { it.averageBitrate }?.content
-            ?: pool.filter { it.format == MediaFormat.M4A }.minByOrNull { it.averageBitrate }?.content
-            ?: pool.minByOrNull { it.averageBitrate }?.content
     }
 
     private fun rankByQueryRelevance(

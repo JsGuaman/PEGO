@@ -59,10 +59,13 @@ class PlayerController(
 
     private var mediaController: MediaController? = null
     private val controllerDeferred = CompletableDeferred<MediaController>()
+    private var originalQueue: List<TrackItem> = emptyList()
     private var currentQueue: List<TrackItem> = emptyList()
     private var trackById: Map<String, TrackItem> = emptyMap()
+    private var shuffleEnabled: Boolean = false
     private var playJob: Job? = null
     private var prefetchJob: Job? = null
+    private val trackRetryAttempts = mutableMapOf<String, Int>()
 
     init {
         connectController()
@@ -84,11 +87,13 @@ class PlayerController(
                 mediaController = controller
                 controllerDeferred.complete(controller)
 
-                // Sync if service was already playing in background
+                // Sync if service was already playing in background; keep ExoPlayer timeline linear
+                // because PlayerController manages Spotify-style full-playlist shuffle directly.
+                controller.shuffleModeEnabled = false
                 _uiState.update {
                     it.copy(
                         isPlaying = controller.isPlaying,
-                        shuffleEnabled = controller.shuffleModeEnabled,
+                        shuffleEnabled = shuffleEnabled,
                         repeatMode = mapExoRepeatMode(controller.repeatMode),
                         durationMs = controller.duration.coerceAtLeast(it.durationMs)
                     )
@@ -100,6 +105,9 @@ class PlayerController(
                     }
 
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState == Player.STATE_READY) {
+                            _uiState.value.currentTrack?.id?.let { trackRetryAttempts.remove(it) }
+                        }
                         _uiState.update {
                             it.copy(
                                 isBuffering = playbackState == Player.STATE_BUFFERING,
@@ -114,6 +122,7 @@ class PlayerController(
                         _uiState.update {
                             it.copy(
                                 currentTrack = matchedTrack,
+                                queue = currentQueue,
                                 positionMs = 0L,
                                 durationMs = controller.duration.takeIf { d -> d > 0L }
                                     ?: (matchedTrack.durationSeconds * 1000L),
@@ -124,20 +133,43 @@ class PlayerController(
                         prefetchUpcomingTracks(controller.currentMediaItemIndex)
                     }
 
-                    override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
-                        _uiState.update { it.copy(shuffleEnabled = shuffleModeEnabled) }
-                    }
-
                     override fun onRepeatModeChanged(repeatMode: Int) {
                         _uiState.update { it.copy(repeatMode = mapExoRepeatMode(repeatMode)) }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        val failedTrack = _uiState.value.currentTrack
+                        val currentIndex = controller.currentMediaItemIndex
+                        if (
+                            failedTrack != null &&
+                            currentIndex in 0 until controller.mediaItemCount
+                        ) {
+                            val nextAttempt = (trackRetryAttempts[failedTrack.id] ?: 0) + 1
+                            if (nextAttempt <= 3) {
+                                trackRetryAttempts[failedTrack.id] = nextAttempt
+                                if (failedTrack.sourceUrl.isNotBlank()) {
+                                    extractorRepo.invalidateStreamCache(failedTrack.sourceUrl)
+                                }
+                                val retryItem = buildRetryMediaItem(failedTrack, nextAttempt)
+                                _uiState.update {
+                                    it.copy(
+                                        isBuffering = true,
+                                        errorMessage = null
+                                    )
+                                }
+                                controller.replaceMediaItem(currentIndex, retryItem)
+                                controller.seekTo(currentIndex, 0L)
+                                controller.prepare()
+                                controller.play()
+                                return
+                            }
+                        }
+
                         _uiState.update {
                             it.copy(
                                 isBuffering = false,
                                 isPlaying = false,
-                                errorMessage = error.localizedMessage ?: "Error al reproducir el audio"
+                                errorMessage = "No se pudo reproducir esta canción. Intenta de nuevo."
                             )
                         }
                     }
@@ -164,23 +196,26 @@ class PlayerController(
     }
 
     fun playTrack(track: TrackItem, queue: List<TrackItem> = listOf(track)) {
-        val effectiveQueue = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
-        val startIndex = effectiveQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        trackRetryAttempts.remove(track.id)
+        val effectiveOriginal = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
         val controller = mediaController
 
-        // Fast path: switching songs inside the already-loaded queue skips rebuilding MediaItems & ExoPlayer timeline
+        // Fast path in Sequential mode: switching songs inside the already-loaded queue
         if (
+            !shuffleEnabled &&
             controller != null &&
-            controller.mediaItemCount == effectiveQueue.size &&
-            currentQueue.size == effectiveQueue.size &&
-            currentQueue.indices.all { idx -> currentQueue[idx].id == effectiveQueue[idx].id }
+            controller.mediaItemCount == effectiveOriginal.size &&
+            currentQueue.size == effectiveOriginal.size &&
+            currentQueue.indices.all { idx -> currentQueue[idx].id == effectiveOriginal[idx].id }
         ) {
             playJob?.cancel()
             prefetchJob?.cancel()
 
+            val startIndex = effectiveOriginal.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
             val previousAtTarget = currentQueue[startIndex]
-            currentQueue = effectiveQueue
-            trackById = effectiveQueue.associateBy { it.id }
+            originalQueue = effectiveOriginal
+            currentQueue = effectiveOriginal
+            trackById = effectiveOriginal.associateBy { it.id }
 
             if (
                 previousAtTarget.localUri != track.localUri ||
@@ -189,24 +224,39 @@ class PlayerController(
                 controller.replaceMediaItem(startIndex, buildMediaItemForTrack(track))
             }
 
+            controller.shuffleModeEnabled = false
+            controller.seekTo(startIndex, 0L)
+            controller.play()
             _uiState.update {
                 it.copy(
                     currentTrack = track,
-                    queue = effectiveQueue,
+                    queue = currentQueue,
                     isBuffering = !track.isDownloaded,
                     positionMs = 0L,
                     durationMs = track.durationSeconds * 1000L,
                     errorMessage = null
                 )
             }
-            controller.seekTo(startIndex, 0L)
-            controller.play()
             prefetchUpcomingTracks(startIndex)
             return
         }
 
-        currentQueue = effectiveQueue
-        trackById = effectiveQueue.associateBy { it.id }
+        // Spotify-style shuffle: put selected track first (index 0) and shuffle ALL remaining N-1 tracks after it
+        // so the entire playlist plays through without stopping early.
+        originalQueue = effectiveOriginal
+        val activeQueue = if (shuffleEnabled && effectiveOriginal.size > 1) {
+            listOf(track) + effectiveOriginal.filter { it.id != track.id }.shuffled()
+        } else {
+            effectiveOriginal
+        }
+        val startIndex = if (shuffleEnabled && effectiveOriginal.size > 1) {
+            0
+        } else {
+            activeQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        }
+
+        currentQueue = activeQueue
+        trackById = activeQueue.associateBy { it.id }
 
         playJob?.cancel()
         prefetchJob?.cancel()
@@ -215,7 +265,7 @@ class PlayerController(
             _uiState.update {
                 it.copy(
                     currentTrack = track,
-                    queue = effectiveQueue,
+                    queue = activeQueue,
                     isBuffering = !track.isDownloaded,
                     positionMs = 0L,
                     durationMs = track.durationSeconds * 1000L,
@@ -228,14 +278,15 @@ class PlayerController(
 
                 // Send the full playlist atomically to MediaSession so the device notification,
                 // lock screen, and Bluetooth always receive the complete queue & Next/Previous actions.
-                val mediaItems = if (effectiveQueue.size > 1) {
+                val mediaItems = if (activeQueue.size > 1) {
                     withContext(Dispatchers.Default) {
-                        effectiveQueue.map { buildMediaItemForTrack(it) }
+                        activeQueue.map { buildMediaItemForTrack(it) }
                     }
                 } else {
                     listOf(buildMediaItemForTrack(track))
                 }
 
+                activeController.shuffleModeEnabled = false
                 activeController.setMediaItems(mediaItems, startIndex, 0L)
                 activeController.prepare()
                 activeController.play()
@@ -252,20 +303,137 @@ class PlayerController(
         }
     }
 
-    fun toggleShuffle() {
+    /**
+     * Jumps directly to [track] inside the active queue WITHOUT rebuilding or reshuffling.
+     */
+    fun playFromActiveQueue(track: TrackItem) {
         val controller = mediaController
-        if (controller == null) {
-            scope.launch {
-                val connected = awaitController() ?: return@launch
-                val next = !connected.shuffleModeEnabled
-                connected.shuffleModeEnabled = next
-                _uiState.update { it.copy(shuffleEnabled = next) }
+        if (controller != null && controller.mediaItemCount > 0) {
+            for (idx in 0 until controller.mediaItemCount) {
+                if (controller.getMediaItemAt(idx).mediaId == track.id) {
+                    trackRetryAttempts.remove(track.id)
+                    controller.seekTo(idx, 0L)
+                    controller.play()
+                    _uiState.update {
+                        it.copy(
+                            currentTrack = track,
+                            queue = currentQueue,
+                            positionMs = 0L,
+                            durationMs = track.durationSeconds * 1000L,
+                            errorMessage = null
+                        )
+                    }
+                    prefetchUpcomingTracks(idx)
+                    return
+                }
             }
-            return
         }
-        val next = !controller.shuffleModeEnabled
-        controller.shuffleModeEnabled = next
-        _uiState.update { it.copy(shuffleEnabled = next) }
+        playTrack(track, originalQueue.ifEmpty { listOf(track) })
+    }
+
+    fun setShuffleEnabled(enabled: Boolean) {
+        if (shuffleEnabled != enabled) {
+            toggleShuffle()
+        }
+    }
+
+    /**
+     * Appends generated radio/recommended tracks right behind the currently playing track
+     * WITHOUT interrupting playback (used by Voice Assistant "play X first and generate playlist").
+     */
+    fun appendTracksToActiveQueue(extraTracks: List<TrackItem>) {
+        if (extraTracks.isEmpty()) return
+        val existingIds = currentQueue.map { it.id }.toHashSet()
+        val toAdd = extraTracks.filter { it.id !in existingIds }
+        if (toAdd.isEmpty()) return
+
+        originalQueue = originalQueue + toAdd
+        val orderedToAdd = if (shuffleEnabled) toAdd.shuffled() else toAdd
+        currentQueue = currentQueue + orderedToAdd
+        trackById = currentQueue.associateBy { it.id }
+
+        _uiState.update { it.copy(queue = currentQueue) }
+
+        val controller = mediaController ?: return
+        scope.launch {
+            val mediaItems = withContext(Dispatchers.Default) {
+                orderedToAdd.map { buildMediaItemForTrack(it) }
+            }
+            controller.addMediaItems(mediaItems)
+            prefetchUpcomingTracks(controller.currentMediaItemIndex)
+        }
+    }
+
+    fun toggleShuffle() {
+        val nextShuffle = !shuffleEnabled
+        shuffleEnabled = nextShuffle
+        _uiState.update { it.copy(shuffleEnabled = nextShuffle) }
+
+        val controller = mediaController ?: return
+        val current = _uiState.value.currentTrack ?: return
+        if (originalQueue.size <= 1 || controller.mediaItemCount == 0) return
+
+        scope.launch {
+            controller.shuffleModeEnabled = false
+            val currentIdx = (0 until controller.mediaItemCount)
+                .firstOrNull { controller.getMediaItemAt(it).mediaId == current.id }
+                ?: controller.currentMediaItemIndex
+            if (currentIdx !in 0 until controller.mediaItemCount) return@launch
+
+            if (nextShuffle) {
+                // Keep currently playing track seamlessly at index 0, shuffle ALL N-1 other tracks after it
+                val upcoming = originalQueue.filter { it.id != current.id }.shuffled()
+                val newQueue = listOf(current) + upcoming
+                val upcomingItems = withContext(Dispatchers.Default) {
+                    upcoming.map { buildMediaItemForTrack(it) }
+                }
+
+                currentQueue = newQueue
+                trackById = newQueue.associateBy { it.id }
+
+                if (currentIdx > 0) {
+                    controller.removeMediaItems(0, currentIdx)
+                }
+                if (controller.mediaItemCount > 1) {
+                    controller.removeMediaItems(1, controller.mediaItemCount)
+                }
+                if (upcomingItems.isNotEmpty()) {
+                    controller.addMediaItems(1, upcomingItems)
+                }
+                _uiState.update { it.copy(shuffleEnabled = true, queue = newQueue) }
+                prefetchUpcomingTracks(0)
+            } else {
+                // Restore full sequential order seamlessly around the currently playing track
+                val origIdx = originalQueue.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+                val before = originalQueue.subList(0, origIdx)
+                val after = if (origIdx + 1 < originalQueue.size) {
+                    originalQueue.subList(origIdx + 1, originalQueue.size)
+                } else {
+                    emptyList()
+                }
+                val (beforeItems, afterItems) = withContext(Dispatchers.Default) {
+                    before.map { buildMediaItemForTrack(it) } to after.map { buildMediaItemForTrack(it) }
+                }
+
+                currentQueue = originalQueue
+                trackById = originalQueue.associateBy { it.id }
+
+                if (currentIdx > 0) {
+                    controller.removeMediaItems(0, currentIdx)
+                }
+                if (controller.mediaItemCount > 1) {
+                    controller.removeMediaItems(1, controller.mediaItemCount)
+                }
+                if (beforeItems.isNotEmpty()) {
+                    controller.addMediaItems(0, beforeItems)
+                }
+                if (afterItems.isNotEmpty()) {
+                    controller.addMediaItems(afterItems)
+                }
+                _uiState.update { it.copy(shuffleEnabled = false, queue = originalQueue) }
+                prefetchUpcomingTracks(origIdx)
+            }
+        }
     }
 
     fun cycleRepeatMode() {
@@ -306,14 +474,20 @@ class PlayerController(
      * Updates UI queue & current track while casting remotely (DLNA) without playing local audio.
      */
     fun selectTrackForRemoteCast(track: TrackItem, queue: List<TrackItem> = listOf(track)) {
-        val effectiveQueue = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
-        currentQueue = effectiveQueue
-        trackById = effectiveQueue.associateBy { it.id }
+        val effectiveOriginal = if (queue.any { it.id == track.id }) queue else listOf(track) + queue
+        originalQueue = effectiveOriginal
+        val activeQueue = if (shuffleEnabled && effectiveOriginal.size > 1) {
+            listOf(track) + effectiveOriginal.filter { it.id != track.id }.shuffled()
+        } else {
+            effectiveOriginal
+        }
+        currentQueue = activeQueue
+        trackById = activeQueue.associateBy { it.id }
         mediaController?.pause()
         _uiState.update {
             it.copy(
                 currentTrack = track,
-                queue = effectiveQueue,
+                queue = activeQueue,
                 isPlaying = false,
                 isBuffering = false,
                 positionMs = 0L,
@@ -329,6 +503,7 @@ class PlayerController(
     }
 
     fun refreshTrackMetadata(updatedTrack: TrackItem, replayAudio: Boolean = false) {
+        originalQueue = originalQueue.map { if (it.id == updatedTrack.id) updatedTrack else it }
         currentQueue = currentQueue.map { if (it.id == updatedTrack.id) updatedTrack else it }
         trackById = currentQueue.associateBy { it.id }
 
@@ -359,6 +534,7 @@ class PlayerController(
     }
 
     fun replaceResolvedTrack(oldId: String, resolvedTrack: TrackItem) {
+        originalQueue = originalQueue.map { if (it.id == oldId) resolvedTrack else it }
         currentQueue = currentQueue.map { if (it.id == oldId) resolvedTrack else it }
         trackById = currentQueue.associateBy { it.id }
         if (_uiState.value.currentTrack?.id == oldId) {
@@ -401,6 +577,38 @@ class PlayerController(
                 }.awaitAll()
             }
         }
+    }
+
+    private fun buildRetryMediaItem(track: TrackItem, retryAttempt: Int): MediaItem {
+        val retryUri = Uri.Builder()
+            .scheme(PegoPlaybackService.SCHEME_PEGO)
+            .authority("resolve")
+            .appendQueryParameter("sourceUrl", track.sourceUrl)
+            .appendQueryParameter("artist", track.artist)
+            .appendQueryParameter("title", track.cleanTitle.ifBlank { track.title })
+            .appendQueryParameter("retry", retryAttempt.toString())
+            .build()
+
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.cleanTitle.ifBlank { track.title })
+            .setArtist(track.artist)
+            .setAlbumTitle(track.album.ifBlank { null })
+            .setArtworkUri(track.bestCoverUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(retryUri)
+            .setRequestMetadata(
+                MediaItem.RequestMetadata.Builder()
+                    .setMediaUri(retryUri)
+                    .build()
+            )
+            .setMediaMetadata(metadata)
+            .build()
     }
 
     private fun buildMediaItemForTrack(track: TrackItem): MediaItem {

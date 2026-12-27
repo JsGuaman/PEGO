@@ -104,4 +104,13 @@ object PegoRustCore {
     @JvmStatic external fun nativeDlnaStop(avTransportUrl: String): Boolean
     @JvmStatic external fun nativeDlnaSeek(avTransportUrl: String, positionSeconds: Long): Boolean
     @JvmStatic external fun nativeDlnaGetPositionInfoJson(avTransportUrl: String): String?
+
+    // --- Voice Assistant NLU ---
+    @JvmStatic external fun nativeParseVoiceCommandJson(
+        rawQuery: String,
+        mediaFocus: String,
+        extraArtist: String,
+        extraTitle: String,
+        extraPlaylist: String
+    ): String
 }

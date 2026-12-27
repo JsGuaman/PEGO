@@ -1,7 +1,11 @@
 package com.pego.music.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.ContentCut
@@ -49,12 +54,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,6 +77,8 @@ import com.pego.music.ui.theme.PegoBlack
 import com.pego.music.ui.theme.PegoCard
 import com.pego.music.ui.theme.PegoGreen
 import com.pego.music.ui.theme.PegoTextSecondary
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,6 +97,7 @@ fun FullPlayerSheet(
     onToggleShuffle: () -> Unit,
     onCycleRepeatMode: () -> Unit,
     onOpenDevices: () -> Unit,
+    onOpenQueue: () -> Unit,
     onDownloadClick: (TrackItem) -> Unit,
     onAddToPlaylist: (TrackItem) -> Unit,
     onEditCover: (TrackItem) -> Unit,
@@ -120,7 +132,7 @@ fun FullPlayerSheet(
                     )
                 }
                 Text(
-                    text = if (isCastingOrExternal) activeDeviceLabel else if (track.isDownloaded) "OFFLINE" else "",
+                    text = if (track.isDownloaded) "OFFLINE" else "",
                     style = MaterialTheme.typography.labelMedium,
                     color = PegoGreen,
                     maxLines = 1,
@@ -128,21 +140,12 @@ fun FullPlayerSheet(
                     modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                     textAlign = TextAlign.Center
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onOpenDevices) {
-                        Icon(
-                            imageVector = if (isCastingOrExternal) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
-                            contentDescription = "Conectar dispositivo",
-                            tint = if (isCastingOrExternal) PegoGreen else PegoTextSecondary
-                        )
-                    }
-                    IconButton(onClick = { showLyrics = !showLyrics }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lyrics,
-                            contentDescription = "Letras",
-                            tint = if (showLyrics) PegoGreen else PegoTextSecondary
-                        )
-                    }
+                IconButton(onClick = { showLyrics = !showLyrics }) {
+                    Icon(
+                        imageVector = Icons.Rounded.Lyrics,
+                        contentDescription = "Letras",
+                        tint = if (showLyrics) PegoGreen else PegoTextSecondary
+                    )
                 }
             }
 
@@ -186,16 +189,58 @@ fun FullPlayerSheet(
                     }
                 }
             } else {
+                val scope = rememberCoroutineScope()
+                val coverOffsetX = remember { Animatable(0f) }
+                val swipeThresholdPx = with(LocalDensity.current) { 80.dp.toPx() }
+                val maxDragPx = with(LocalDensity.current) { 220.dp.toPx() }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .pointerInput(track.id) {
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    val current = coverOffsetX.value
+                                    when {
+                                        current <= -swipeThresholdPx -> onNext()
+                                        current >= swipeThresholdPx -> onPrevious()
+                                    }
+                                    scope.launch {
+                                        coverOffsetX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(
+                                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                stiffness = Spring.StiffnessMedium
+                                            )
+                                        )
+                                    }
+                                },
+                                onDragCancel = {
+                                    scope.launch { coverOffsetX.animateTo(0f) }
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    scope.launch {
+                                        val next = (coverOffsetX.value + dragAmount)
+                                            .coerceIn(-maxDragPx, maxDragPx)
+                                        coverOffsetX.snapTo(next)
+                                    }
+                                }
+                            )
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.88f)
                             .aspectRatio(1f)
+                            .graphicsLayer {
+                                translationX = coverOffsetX.value
+                                rotationZ = (coverOffsetX.value / maxDragPx) * 5f
+                                alpha = (1f - (abs(coverOffsetX.value) / (maxDragPx * 1.5f)))
+                                    .coerceIn(0.4f, 1f)
+                            }
                             .clip(RoundedCornerShape(16.dp))
                             .background(PegoCard),
                         contentAlignment = Alignment.Center
@@ -393,6 +438,49 @@ fun FullPlayerSheet(
                         imageVector = repeatIcon,
                         contentDescription = "Repetir",
                         tint = if (playbackState.repeatMode != RepeatMode.OFF) PegoGreen else PegoTextSecondary
+                    )
+                }
+            }
+
+            // Spotify-style bottom utility bar: Connect Device (bottom-left) & Queue (bottom-right)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenDevices)
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (isCastingOrExternal) Icons.Rounded.CastConnected else Icons.Rounded.Cast,
+                        contentDescription = "Conectar dispositivo",
+                        tint = if (isCastingOrExternal) PegoGreen else PegoTextSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    if (isCastingOrExternal) {
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(
+                            text = activeDeviceLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = PegoGreen,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                IconButton(onClick = onOpenQueue) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.QueueMusic,
+                        contentDescription = "Fila de reproducción",
+                        tint = PegoTextSecondary,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             }

@@ -23,6 +23,7 @@ import com.pego.music.domain.model.PlaylistPreview
 import com.pego.music.domain.model.TrackItem
 import com.pego.music.player.CastUiState
 import com.pego.music.player.DlnaDevice
+import com.pego.music.player.ParsedVoiceCommand
 import com.pego.music.player.PlaybackUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -816,19 +817,34 @@ class PegoViewModel(
         }
     }
 
+    fun playFromActiveQueue(track: TrackItem) {
+        val synced = allSavedTracksMap.value[track.id] ?: track
+        val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
+        if (activeDlna != null) {
+            val currentQueue = playbackState.value.queue.ifEmpty { listOf(synced) }
+            container.playerController.selectTrackForRemoteCast(synced, currentQueue)
+            loadLyricsFor(synced)
+            viewModelScope.launch {
+                val ok = container.castDeviceManager.castTrackToDevice(activeDlna, synced)
+                if (!ok) {
+                    _uiMessage.value = "Error al transmitir a ${activeDlna.name}"
+                }
+            }
+        } else {
+            container.playerController.playFromActiveQueue(synced)
+            loadLyricsFor(synced)
+        }
+    }
+
     fun playNext() {
         val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
         if (activeDlna != null) {
-            val state = container.playerController.uiState.value
+            val state = playbackState.value
             val queue = state.queue
             if (queue.isEmpty()) return
             val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }.coerceAtLeast(0)
-            val nextTrack = if (state.shuffleEnabled && queue.size > 1) {
-                queue.filterIndexed { idx, _ -> idx != currentIdx }.random()
-            } else {
-                queue[(currentIdx + 1) % queue.size]
-            }
-            playTrack(nextTrack, queue)
+            val nextTrack = queue[(currentIdx + 1) % queue.size]
+            playFromActiveQueue(nextTrack)
         } else {
             container.playerController.playNext()
         }
@@ -837,12 +853,12 @@ class PegoViewModel(
     fun playPrevious() {
         val activeDlna = container.castDeviceManager.uiState.value.activeDlnaDevice
         if (activeDlna != null) {
-            val state = container.playerController.uiState.value
+            val state = playbackState.value
             val queue = state.queue
             if (queue.isEmpty()) return
             val currentIdx = queue.indexOfFirst { it.id == state.currentTrack?.id }.coerceAtLeast(0)
             val prevTrack = queue[if (currentIdx - 1 >= 0) currentIdx - 1 else queue.lastIndex]
-            playTrack(prevTrack, queue)
+            playFromActiveQueue(prevTrack)
         } else {
             container.playerController.playPrevious()
         }
@@ -858,6 +874,73 @@ class PegoViewModel(
 
     fun toggleShuffle() = container.playerController.toggleShuffle()
     fun cycleRepeatMode() = container.playerController.cycleRepeatMode()
+
+    // --- Voice Assistant Command Execution (Google Assistant / Gemini / MEDIA_PLAY_FROM_SEARCH) ---
+
+    fun handleVoicePlayCommand(
+        rawQuery: String,
+        mediaFocus: String? = null,
+        extraArtist: String? = null,
+        extraTitle: String? = null,
+        extraPlaylist: String? = null
+    ) {
+        viewModelScope.launch {
+            val command = container.voiceCommandRouter.parse(
+                rawQuery = rawQuery,
+                mediaFocus = mediaFocus,
+                extraArtist = extraArtist,
+                extraTitle = extraTitle,
+                extraPlaylist = extraPlaylist
+            )
+            when (command) {
+                ParsedVoiceCommand.Next -> {
+                    playNext()
+                    return@launch
+                }
+                ParsedVoiceCommand.Previous -> {
+                    playPrevious()
+                    return@launch
+                }
+                ParsedVoiceCommand.Pause -> {
+                    container.playerController.pause()
+                    return@launch
+                }
+                ParsedVoiceCommand.Resume -> {
+                    container.playerController.resume()
+                    return@launch
+                }
+                is ParsedVoiceCommand.SetShuffle -> {
+                    container.playerController.setShuffleEnabled(command.enabled)
+                    _uiMessage.value = if (command.enabled) "Modo aleatorio activado" else "Modo secuencial activado"
+                    return@launch
+                }
+                else -> Unit
+            }
+
+            val plan = container.voiceCommandRouter.resolvePlan(command)
+            if (plan == null) {
+                _uiMessage.value = "No se encontró música para \"$rawQuery\""
+                return@launch
+            }
+
+            plan.shuffle?.let { container.playerController.setShuffleEnabled(it) }
+            playTrack(plan.startTrack, plan.queue)
+            _uiMessage.value = plan.statusMessage
+
+            // If user asked to play a song first and generate a playlist/radio from it,
+            // generate the radio in parallel so playback starts immediately without waiting!
+            val radioSeed = plan.radioSeedTrack
+            if (radioSeed != null) {
+                launch {
+                    val radioTracks = container.voiceCommandRouter.generateRadioTracks(radioSeed, limit = 20)
+                    if (radioTracks.isNotEmpty() && playbackState.value.currentTrack?.id == radioSeed.id) {
+                        container.playerController.appendTracksToActiveQueue(radioTracks)
+                        _uiMessage.value = "Lista generada (${radioTracks.size + 1} canciones)"
+                    }
+                }
+            }
+        }
+    }
 
     // --- Device Connect / Casting (Bluetooth-Alexa Output + Rust DLNA/UPnP) ---
 

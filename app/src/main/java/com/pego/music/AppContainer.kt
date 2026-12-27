@@ -13,6 +13,7 @@ import com.pego.music.data.recommend.RecommendationEngine
 import com.pego.music.data.tagger.AudioTagger
 import com.pego.music.player.CastDeviceManager
 import com.pego.music.player.PlayerController
+import com.pego.music.player.VoiceCommandRouter
 import okhttp3.OkHttpClient
 
 class AppContainer(context: Context) {
@@ -30,4 +31,5 @@ class AppContainer(context: Context) {
     val downloadOrchestrator = DownloadOrchestrator(appContext, database.pegoDao())
     val playerController = PlayerController(appContext, extractorRepo)
     val castDeviceManager = CastDeviceManager(appContext, extractorRepo)
+    val voiceCommandRouter = VoiceCommandRouter(database.pegoDao(), extractorRepo, recommendationEngine)
 }

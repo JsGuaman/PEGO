@@ -1,6 +1,6 @@
 use crate::{
     audio_tagger, dlna, image_quality, lyrics, metadata_enricher, recommendations, title_cleaner,
-    youtube_url, TrackDto,
+    voice_command, youtube_url, TrackDto,
 };
 use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
@@ -554,5 +554,36 @@ pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_native
         let res = dlna::get_position_info(&ctrl)
             .and_then(|info| serde_json::to_string(&info).ok());
         to_optional_jstring(env, res)
+    })
+}
+
+// --- Voice Assistant Command NLU ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeParseVoiceCommandJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_query: JString,
+    media_focus: JString,
+    extra_artist: JString,
+    extra_title: JString,
+    extra_playlist: JString,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let q = get_string(env, &raw_query);
+        let mf = get_string(env, &media_focus);
+        let ea = get_string(env, &extra_artist);
+        let et = get_string(env, &extra_title);
+        let ep = get_string(env, &extra_playlist);
+
+        let cmd = voice_command::parse_voice_command(
+            &q,
+            if mf.trim().is_empty() { None } else { Some(mf.as_str()) },
+            if ea.trim().is_empty() { None } else { Some(ea.as_str()) },
+            if et.trim().is_empty() { None } else { Some(et.as_str()) },
+            if ep.trim().is_empty() { None } else { Some(ep.as_str()) },
+        );
+        let json = serde_json::to_string(&cmd).unwrap_or_default();
+        to_jstring(env, &json)
     })
 }

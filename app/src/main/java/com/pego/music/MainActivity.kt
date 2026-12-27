@@ -1,10 +1,12 @@
 package com.pego.music
 
 import android.Manifest
+import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -46,6 +48,7 @@ import com.pego.music.ui.components.CreatePlaylistDialog
 import com.pego.music.ui.components.EditCoverDialog
 import com.pego.music.ui.components.FullPlayerSheet
 import com.pego.music.ui.components.MiniPlayer
+import com.pego.music.ui.components.QueueSheet
 import com.pego.music.ui.components.TrimAudioDialog
 import com.pego.music.ui.screens.HomeScreen
 import com.pego.music.ui.screens.LibraryScreen
@@ -73,14 +76,16 @@ class MainActivity : ComponentActivity() {
         askRuntimePermissionsIfNeeded()
 
         val initialSharedUrl = extractUrlFromIntent(intent)
+        val initialVoiceHandled = dispatchVoiceIntentIfPresent(intent)
 
         setContent {
             PegoTheme {
                 var selectedTab by remember {
                     mutableIntStateOf(if (initialSharedUrl != null) 1 else 0)
                 }
-                var showFullPlayer by remember { mutableStateOf(false) }
+                var showFullPlayer by remember { mutableStateOf(initialVoiceHandled) }
                 var showConnectDevices by remember { mutableStateOf(false) }
+                var showQueueSheet by remember { mutableStateOf(false) }
                 var trackForPlaylist by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForTrim by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForCover by remember { mutableStateOf<TrackItem?>(null) }
@@ -131,10 +136,9 @@ class MainActivity : ComponentActivity() {
                         Column {
                             MiniPlayer(
                                 playbackState = playbackState,
-                                isCastingOrExternal = castState.isRemoteOrExternal,
-                                activeDeviceLabel = castState.activeDeviceLabel,
                                 onTogglePlayPause = viewModel::togglePlayPause,
-                                onOpenDevices = { showConnectDevices = true },
+                                onNext = viewModel::playNext,
+                                onPrevious = viewModel::playPrevious,
                                 onExpand = { showFullPlayer = true }
                             )
                             NavigationBar(containerColor = PegoSurface) {
@@ -287,6 +291,7 @@ class MainActivity : ComponentActivity() {
                         onToggleShuffle = viewModel::toggleShuffle,
                         onCycleRepeatMode = viewModel::cycleRepeatMode,
                         onOpenDevices = { showConnectDevices = true },
+                        onOpenQueue = { showQueueSheet = true },
                         onDownloadClick = viewModel::downloadSingleTrack,
                         onAddToPlaylist = { trackForPlaylist = it },
                         onEditCover = {
@@ -331,6 +336,17 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (showQueueSheet) {
+                    QueueSheet(
+                        currentTrack = currentSyncedTrack ?: playbackState.currentTrack,
+                        queue = playbackState.queue,
+                        onDismiss = { showQueueSheet = false },
+                        onSelectTrack = { selected ->
+                            viewModel.playFromActiveQueue(selected)
+                        }
+                    )
+                }
+
                 trackForTrim?.let { target ->
                     val syncedTarget = savedTracksMap[target.id] ?: target
                     TrimAudioDialog(
@@ -364,9 +380,31 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (dispatchVoiceIntentIfPresent(intent)) return
         extractUrlFromIntent(intent)?.let { url ->
             viewModel.submitSearchOrLink(url)
         }
+    }
+
+    private fun dispatchVoiceIntentIfPresent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return false
+
+        val query = intent.getStringExtra(SearchManager.QUERY).orEmpty()
+        val focus = intent.getStringExtra(MediaStore.EXTRA_MEDIA_FOCUS)
+        val artist = intent.getStringExtra(MediaStore.EXTRA_MEDIA_ARTIST)
+        val title = intent.getStringExtra(MediaStore.EXTRA_MEDIA_TITLE)
+        @Suppress("DEPRECATION")
+        val playlist = intent.getStringExtra(MediaStore.EXTRA_MEDIA_PLAYLIST)
+
+        viewModel.handleVoicePlayCommand(
+            rawQuery = query,
+            mediaFocus = focus,
+            extraArtist = artist,
+            extraTitle = title,
+            extraPlaylist = playlist
+        )
+        return true
     }
 
     private fun extractUrlFromIntent(intent: Intent?): String? {

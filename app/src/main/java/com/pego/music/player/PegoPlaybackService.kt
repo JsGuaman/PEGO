@@ -3,11 +3,13 @@ package com.pego.music.player
 import android.app.PendingIntent
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
@@ -19,19 +21,34 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
-import androidx.media3.session.MediaSessionService
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.MoreExecutors
 import com.pego.music.MainActivity
 import com.pego.music.PegoApp
 import com.pego.music.core.network.OkHttpDownloader
+import com.pego.music.domain.model.DownloadStatus
+import com.pego.music.domain.model.TrackItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import java.io.File
+import java.util.concurrent.Executors
 
-class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
+/**
+ * Background Media3 [MediaLibraryService] supporting:
+ * - Full playback queue on notification, lock screen, floating top window, and Bluetooth AVRCP
+ * - Google Assistant / Gemini / Android Auto voice search (`onAddMediaItems` searchQuery,
+ *   `onSearch`, `onGetSearchResult`) and browsable playlists/downloads (`onGetLibraryRoot`, `onGetChildren`)
+ * - Multi-attempt self-healing YouTube stream resolution + custom [PegoBitmapLoader]
+ */
+class PegoPlaybackService : MediaLibraryService(), MediaLibraryService.MediaLibrarySession.Callback {
 
-    private var mediaSession: MediaSession? = null
+    private var mediaLibrarySession: MediaLibrarySession? = null
+    private val asyncExecutor = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(2))
 
     @OptIn(UnstableApi::class)
     override fun onCreate() {
@@ -50,22 +67,39 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
 
         val baseDataSourceFactory = DefaultDataSource.Factory(this, cachedHttpFactory)
 
-        // Resolves pego://resolve?... queue URIs on-the-fly so full playlists live natively inside
-        // ExoPlayer/MediaSession and work from the notification, lock screen, and Bluetooth controls.
         val resolvingFactory = ResolvingDataSource.Factory(baseDataSourceFactory) { dataSpec: DataSpec ->
             val uri = dataSpec.uri
             if (uri.scheme == SCHEME_PEGO) {
                 val sourceUrl = uri.getQueryParameter("sourceUrl").orEmpty()
                 val artist = uri.getQueryParameter("artist").orEmpty()
                 val title = uri.getQueryParameter("title").orEmpty()
+                val retry = uri.getQueryParameter("retry")?.toIntOrNull() ?: 0
+
                 val resolvedHttpUrl = runBlocking(Dispatchers.IO) {
-                    val targetUrl = sourceUrl.ifBlank {
-                        extractorRepo.searchMusic("$artist $title", originalsOnly = true)
-                            .firstOrNull()
-                            ?.sourceUrl
+                    val primaryUrl = if (sourceUrl.isNotBlank() && retry < 3) {
+                        sourceUrl
+                    } else {
+                        val searchResults = extractorRepo.searchMusic("$artist $title", originalsOnly = true)
+                        val pickIndex = if (retry >= 3 && searchResults.size > 1) 1 else 0
+                        searchResults.getOrNull(pickIndex)?.sourceUrl
+                            ?: searchResults.firstOrNull()?.sourceUrl
+                            ?: sourceUrl.takeIf { it.isNotBlank() }
                             ?: throw IllegalStateException("No se encontró audio para $title")
                     }
-                    extractorRepo.resolveFastStreamingAudioUrl(targetUrl)
+
+                    val primaryAttempt = runCatching {
+                        extractorRepo.resolveStreamingAudioUrl(primaryUrl, attempt = retry)
+                    }.getOrNull()
+
+                    if (!primaryAttempt.isNullOrBlank()) {
+                        primaryAttempt
+                    } else {
+                        val altResults = extractorRepo.searchMusic("$artist $title", originalsOnly = false)
+                        val altUrl = altResults.firstOrNull { it.sourceUrl != primaryUrl }?.sourceUrl
+                            ?: altResults.firstOrNull()?.sourceUrl
+                            ?: throw IllegalStateException("No se encontró audio alternativo para $title")
+                        extractorRepo.resolveStreamingAudioUrl(altUrl, attempt = 2)
+                    }
                 }
                 dataSpec.withUri(Uri.parse(resolvedHttpUrl))
             } else {
@@ -97,8 +131,6 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
             .setHandleAudioBecomingNoisy(true)
             .build()
 
-        // Ensure Android SystemUI / lock screen / Bluetooth always receive queue timeline
-        // and enabled Next/Previous transport controls across the full playlist.
         val sessionPlayer = object : ForwardingPlayer(exoPlayer) {
             override fun getAvailableCommands(): Player.Commands {
                 val base = super.getAvailableCommands()
@@ -136,7 +168,8 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
                 if (hasNextMediaItem()) {
                     super.seekToNext()
                 } else if (mediaItemCount > 1) {
-                    seekTo(0, 0L)
+                    val firstIdx = currentTimeline.getFirstWindowIndex(shuffleModeEnabled)
+                    seekTo(if (firstIdx != C.INDEX_UNSET) firstIdx else 0, 0L)
                 } else {
                     super.seekToNext()
                 }
@@ -152,7 +185,8 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
                 } else if (hasPreviousMediaItem()) {
                     super.seekToPrevious()
                 } else if (mediaItemCount > 1) {
-                    seekTo(mediaItemCount - 1, 0L)
+                    val lastIdx = currentTimeline.getLastWindowIndex(shuffleModeEnabled)
+                    seekTo(if (lastIdx != C.INDEX_UNSET) lastIdx else mediaItemCount - 1, 0L)
                 } else {
                     super.seekToPrevious()
                 }
@@ -162,7 +196,8 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
                 if (hasPreviousMediaItem()) {
                     super.seekToPreviousMediaItem()
                 } else if (mediaItemCount > 1) {
-                    seekTo(mediaItemCount - 1, 0L)
+                    val lastIdx = currentTimeline.getLastWindowIndex(shuffleModeEnabled)
+                    seekTo(if (lastIdx != C.INDEX_UNSET) lastIdx else mediaItemCount - 1, 0L)
                 } else {
                     super.seekToPreviousMediaItem()
                 }
@@ -176,9 +211,9 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        mediaSession = MediaSession.Builder(this, sessionPlayer)
+        mediaLibrarySession = MediaLibrarySession.Builder(this, sessionPlayer, this)
             .setSessionActivity(sessionActivityIntent)
-            .setCallback(this)
+            .setBitmapLoader(PegoBitmapLoader(this))
             .build()
     }
 
@@ -189,11 +224,118 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
         return MediaSession.ConnectionResult.AcceptedResultBuilder(session).build()
     }
 
+    override fun onGetLibraryRoot(
+        session: MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        params: LibraryParams?
+    ): ListenableFuture<LibraryResult<MediaItem>> {
+        val root = MediaItem.Builder()
+            .setMediaId(MEDIA_ID_ROOT)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle("PEGO")
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                    .build()
+            )
+            .build()
+        return Futures.immediateFuture(LibraryResult.ofItem(root, params))
+    }
+
+    override fun onGetChildren(
+        session: MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        parentId: String,
+        page: Int,
+        pageSize: Int,
+        params: LibraryParams?
+    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        return asyncExecutor.submit<LibraryResult<ImmutableList<MediaItem>>> {
+            val dao = (application as PegoApp).container.database.pegoDao()
+            val items: List<MediaItem> = runBlocking(Dispatchers.IO) {
+                when {
+                    parentId == MEDIA_ID_ROOT -> listOf(
+                        browsableFolder(MEDIA_ID_PLAYLISTS, "Playlists", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS),
+                        browsableFolder(MEDIA_ID_DOWNLOADS, "Descargas", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                    )
+                    parentId == MEDIA_ID_PLAYLISTS -> dao.getPlaylistsWithTracksOnce().map { pl ->
+                        browsableFolder(
+                            id = "${MEDIA_ID_PLAYLIST_PREFIX}${pl.playlist.id}",
+                            title = pl.playlist.name,
+                            mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST
+                        )
+                    }
+                    parentId == MEDIA_ID_DOWNLOADS -> dao.getAllTracksOnce()
+                        .filter { it.downloadStatus == DownloadStatus.COMPLETED.name }
+                        .map { trackToMediaItem(it.toDomain()) }
+                    parentId.startsWith(MEDIA_ID_PLAYLIST_PREFIX) -> {
+                        val plId = parentId.removePrefix(MEDIA_ID_PLAYLIST_PREFIX).toLongOrNull()
+                        val match = dao.getPlaylistsWithTracksOnce().firstOrNull { it.playlist.id == plId }
+                        match?.tracks?.map { trackToMediaItem(it.toDomain()) }.orEmpty()
+                    }
+                    else -> emptyList()
+                }
+            }
+            LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+        }
+    }
+
+    override fun onSearch(
+        session: MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        params: LibraryParams?
+    ): ListenableFuture<LibraryResult<Void>> {
+        return asyncExecutor.submit<LibraryResult<Void>> {
+            val router = (application as PegoApp).container.voiceCommandRouter
+            val count = runBlocking(Dispatchers.IO) {
+                router.resolveTracksForBackgroundAssistant(query, params?.extras).size
+            }
+            session.notifySearchResultChanged(browser, query, count, params)
+            LibraryResult.ofVoid(params)
+        }
+    }
+
+    override fun onGetSearchResult(
+        session: MediaLibrarySession,
+        browser: MediaSession.ControllerInfo,
+        query: String,
+        page: Int,
+        pageSize: Int,
+        params: LibraryParams?
+    ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+        return asyncExecutor.submit<LibraryResult<ImmutableList<MediaItem>>> {
+            val router = (application as PegoApp).container.voiceCommandRouter
+            val items = runBlocking(Dispatchers.IO) {
+                router.resolveTracksForBackgroundAssistant(query, params?.extras)
+                    .map { trackToMediaItem(it) }
+            }
+            LibraryResult.ofItemList(ImmutableList.copyOf(items), params)
+        }
+    }
+
     override fun onAddMediaItems(
         mediaSession: MediaSession,
         controller: MediaSession.ControllerInfo,
         mediaItems: List<MediaItem>
     ): ListenableFuture<List<MediaItem>> {
+        val firstSearchQuery = mediaItems.firstOrNull()?.requestMetadata?.searchQuery
+        val firstExtras = mediaItems.firstOrNull()?.requestMetadata?.extras
+
+        // Google Assistant / Android Auto voice playback route (`onPlayFromSearch`)
+        if (firstSearchQuery != null) {
+            return asyncExecutor.submit<List<MediaItem>> {
+                val router = (application as PegoApp).container.voiceCommandRouter
+                val resolved = runBlocking(Dispatchers.IO) {
+                    router.resolveTracksForBackgroundAssistant(firstSearchQuery, firstExtras)
+                        .map { trackToMediaItem(it) }
+                }
+                resolved.ifEmpty { mediaItems }
+            }
+        }
+
+        // Standard MediaController queue route: restore stripped LocalConfiguration URI
         val resolved = mediaItems.map { item ->
             val uri = item.requestMetadata.mediaUri ?: item.localConfiguration?.uri
             if (uri != null && item.localConfiguration?.uri != uri) {
@@ -205,12 +347,12 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
         return Futures.immediateFuture(resolved)
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
-        return mediaSession
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
+        return mediaLibrarySession
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = mediaSession?.player
+        val player = mediaLibrarySession?.player
         if (
             player == null ||
             !player.playWhenReady ||
@@ -222,15 +364,81 @@ class PegoPlaybackService : MediaSessionService(), MediaSession.Callback {
     }
 
     override fun onDestroy() {
-        mediaSession?.run {
+        mediaLibrarySession?.run {
             player.release()
             release()
-            mediaSession = null
+            mediaLibrarySession = null
         }
+        asyncExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun browsableFolder(id: String, title: String, mediaType: Int): MediaItem {
+        return MediaItem.Builder()
+            .setMediaId(id)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setIsBrowsable(true)
+                    .setIsPlayable(false)
+                    .setMediaType(mediaType)
+                    .build()
+            )
+            .build()
+    }
+
+    private fun trackToMediaItem(track: TrackItem): MediaItem {
+        val uri = resolveTrackUri(track)
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.cleanTitle.ifBlank { track.title })
+            .setArtist(track.artist)
+            .setAlbumTitle(track.album.ifBlank { null })
+            .setArtworkUri(track.bestCoverUrl.takeIf { it.isNotBlank() }?.let(Uri::parse))
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
+            .build()
+
+        return MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(uri)
+            .setRequestMetadata(
+                MediaItem.RequestMetadata.Builder()
+                    .setMediaUri(uri)
+                    .build()
+            )
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun resolveTrackUri(track: TrackItem): Uri {
+        track.localUri?.takeIf { it.isNotBlank() }?.let { uriStr ->
+            val parsed = Uri.parse(uriStr)
+            when (parsed.scheme) {
+                "content" -> return parsed
+                "file" -> if (parsed.path?.let { File(it).let { f -> f.exists() && f.length() > 0L } } == true) {
+                    return parsed
+                }
+            }
+        }
+        track.localFilePath?.takeIf { it.isNotBlank() }?.let { path ->
+            val f = File(path)
+            if (f.exists() && f.length() > 0L) return Uri.fromFile(f)
+        }
+        return Uri.Builder()
+            .scheme(SCHEME_PEGO)
+            .authority("resolve")
+            .appendQueryParameter("sourceUrl", track.sourceUrl)
+            .appendQueryParameter("artist", track.artist)
+            .appendQueryParameter("title", track.cleanTitle.ifBlank { track.title })
+            .build()
     }
 
     companion object {
         const val SCHEME_PEGO = "pego"
+        private const val MEDIA_ID_ROOT = "pego_root"
+        private const val MEDIA_ID_PLAYLISTS = "pego_playlists"
+        private const val MEDIA_ID_DOWNLOADS = "pego_downloads"
+        private const val MEDIA_ID_PLAYLIST_PREFIX = "pego_pl_"
     }
 }
