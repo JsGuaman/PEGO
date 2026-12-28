@@ -149,6 +149,17 @@ fun TrackRow(
                         } else Modifier
                     )
             )
+            if (track.publicStatsLabel.isNotBlank()) {
+                Text(
+                    text = track.publicStatsLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = PegoGreen,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
 
         OneClickDownloadButton(

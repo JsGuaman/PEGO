@@ -74,6 +74,7 @@ data class CoverEditorUiState(
 
 data class ArtistUiState(
     val artistName: String,
+    val topRatedTracks: List<TrackItem> = emptyList(),
     val downloadedTracks: List<TrackItem> = emptyList(),
     val recommendedTracks: List<TrackItem> = emptyList(),
     val isLoadingRecommendations: Boolean = false
@@ -102,6 +103,7 @@ class PegoViewModel(
     val isLoadingRecommendations: StateFlow<Boolean> = _isLoadingRecommendations.asStateFlow()
 
     private val _selectedArtistName = MutableStateFlow<String?>(null)
+    private val _rawArtistTopRated = MutableStateFlow<List<TrackItem>>(emptyList())
     private val _rawArtistRecs = MutableStateFlow<List<TrackItem>>(emptyList())
     private val _isLoadingArtistRecs = MutableStateFlow(false)
     private val _resolvingTrackIds = MutableStateFlow<Set<String>>(emptySet())
@@ -183,14 +185,20 @@ class PegoViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val artistState: StateFlow<ArtistUiState?> = combine(
-        combine(_selectedArtistName, _rawArtistRecs, _isLoadingArtistRecs) { name, recs, loading ->
-            Triple(name, recs, loading)
+        combine(_selectedArtistName, _rawArtistTopRated, _rawArtistRecs, _isLoadingArtistRecs) { name, topRated, recs, loading ->
+            listOf(name, topRated, recs, loading)
         },
         downloadedTracks,
         allSavedTracksMap,
         _resolvingTrackIds
-    ) { (artistName, rawRecs, loadingRecs), downloaded, savedMap, resolvingIds ->
+    ) { packed, downloaded, savedMap, resolvingIds ->
+        val artistName = packed[0] as? String
         if (artistName.isNullOrBlank()) return@combine null
+        @Suppress("UNCHECKED_CAST")
+        val rawTopRated = packed[1] as List<TrackItem>
+        @Suppress("UNCHECKED_CAST")
+        val rawRecs = packed[2] as List<TrackItem>
+        val loadingRecs = packed[3] as Boolean
 
         val downloadedOfArtist = downloaded.filter { track ->
             TitleCleaner.isExplicitArtistMatch(
@@ -199,10 +207,18 @@ class PegoViewModel(
                 candidateTitle = track.title
             )
         }
+        val syncedTopRated = syncTrackListWithDownloads(rawTopRated, savedMap, resolvingIds)
+        val topKeys = syncedTopRated.map {
+            TitleCleaner.normalizeForMatching("${it.artist} ${it.cleanTitle.ifBlank { it.title }}")
+        }.toHashSet()
         val syncedRecs = syncTrackListWithDownloads(rawRecs, savedMap, resolvingIds)
+            .filterNot {
+                TitleCleaner.normalizeForMatching("${it.artist} ${it.cleanTitle.ifBlank { it.title }}") in topKeys
+            }
 
         ArtistUiState(
             artistName = artistName,
+            topRatedTracks = syncedTopRated,
             downloadedTracks = downloadedOfArtist,
             recommendedTracks = syncedRecs,
             isLoadingRecommendations = loadingRecs
@@ -547,6 +563,14 @@ class PegoViewModel(
                     _rawArtistRecs.update { list ->
                         list.map { if (it.id == current.id) merged else it }
                     }
+                    _rawArtistTopRated.update { list ->
+                        list.map {
+                            if (it.id == current.id) merged.copy(
+                                publicScore = it.publicScore,
+                                publicStatsLabel = it.publicStatsLabel
+                            ) else it
+                        }
+                    }
                     container.playerController.replaceResolvedTrack(current.id, merged)
                     merged
                 } else {
@@ -599,18 +623,32 @@ class PegoViewModel(
         val primary = TitleCleaner.extractPrimaryArtist(rawArtist)
         if (primary.isBlank()) return
         _selectedArtistName.value = primary
+        _rawArtistTopRated.value = emptyList()
         _rawArtistRecs.value = emptyList()
         artistJob?.cancel()
         artistJob = viewModelScope.launch {
             _isLoadingArtistRecs.value = true
-            val recs = runCatching {
-                container.recommendationEngine.recommendStrictForArtist(
-                    rawArtist = primary,
-                    downloadedTracks = downloadedTracks.value,
-                    limit = 20
-                )
-            }.getOrDefault(emptyList())
-            _rawArtistRecs.value = recs
+            val dl = downloadedTracks.value
+            val topDeferred = async {
+                runCatching {
+                    container.recommendationEngine.rankArtistTopTracks(
+                        rawArtist = primary,
+                        downloadedTracks = dl,
+                        limit = 15
+                    )
+                }.getOrDefault(emptyList())
+            }
+            val recsDeferred = async {
+                runCatching {
+                    container.recommendationEngine.recommendStrictForArtist(
+                        rawArtist = primary,
+                        downloadedTracks = dl,
+                        limit = 20
+                    )
+                }.getOrDefault(emptyList())
+            }
+            _rawArtistTopRated.value = topDeferred.await()
+            _rawArtistRecs.value = recsDeferred.await()
             _isLoadingArtistRecs.value = false
         }
     }
@@ -618,6 +656,7 @@ class PegoViewModel(
     fun closeArtistPage() {
         artistJob?.cancel()
         _selectedArtistName.value = null
+        _rawArtistTopRated.value = emptyList()
         _rawArtistRecs.value = emptyList()
     }
 

@@ -447,6 +447,16 @@ class PlayerController(
         _uiState.update { it.copy(repeatMode = mapExoRepeatMode(nextExo)) }
     }
 
+    fun setRepeatMode(mode: RepeatMode) {
+        val exoMode = when (mode) {
+            RepeatMode.OFF -> Player.REPEAT_MODE_OFF
+            RepeatMode.ALL -> Player.REPEAT_MODE_ALL
+            RepeatMode.ONE -> Player.REPEAT_MODE_ONE
+        }
+        mediaController?.repeatMode = exoMode
+        _uiState.update { it.copy(repeatMode = mode) }
+    }
+
     fun playNext() {
         val controller = mediaController ?: return
         controller.seekToNext()

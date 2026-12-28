@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allows local LAN/Tailscale HTTP connections for Ollama/LM Studio and local DLNA renderers
+         while PEGO's own cloud calls (YouTube, iTunes, Deezer, LRCLIB) remain strictly HTTPS. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

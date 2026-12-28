@@ -1,0 +1,6 @@
+• Lanzamiento público v1.0.0 con núcleo nativo en Rust (arm64-v8a, armeabi-v7a, x86_64)
+• Asistente "Oye PEGO" con Voice Match personal (3 muestras) y proceso aislado independiente
+• Agente LLM MCP embebido (17 herramientas) compatible con Google AI Studio (Gemini) y Ollama
+• Ranking público de canciones por artista y playlist (Deezer + ListenBrainz)
+• Transmisión DLNA/UPnP en Rust + selector Bluetooth/Alexa
+• Actualizador integrado desde GitHub Releases

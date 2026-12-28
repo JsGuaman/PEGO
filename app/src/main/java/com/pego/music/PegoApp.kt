@@ -21,9 +21,23 @@ class PegoApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        if (isIsolatedWakeWordProcess()) {
+            // Isolated :oye_pego neural wake-word process stays completely decoupled
+            // from PEGO's music player, Room DB, NewPipe, and ExoPlayer.
+            return
+        }
         NewPipe.init(OkHttpDownloader.getInstance(), Localization("es", "ES"))
         createNotificationChannels()
         container = AppContainer(this)
+    }
+
+    private fun isIsolatedWakeWordProcess(): Boolean {
+        val processName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Application.getProcessName()
+        } else {
+            ""
+        }
+        return processName.endsWith(":oye_pego")
     }
 
     override fun newImageLoader(): ImageLoader {

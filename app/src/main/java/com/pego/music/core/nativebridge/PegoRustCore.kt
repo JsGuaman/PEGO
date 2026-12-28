@@ -105,12 +105,52 @@ object PegoRustCore {
     @JvmStatic external fun nativeDlnaSeek(avTransportUrl: String, positionSeconds: Long): Boolean
     @JvmStatic external fun nativeDlnaGetPositionInfoJson(avTransportUrl: String): String?
 
-    // --- Voice Assistant NLU ---
+    // --- Voice Assistant NLU & Fuzzy Local Library Matcher ---
     @JvmStatic external fun nativeParseVoiceCommandJson(
         rawQuery: String,
         mediaFocus: String,
         extraArtist: String,
         extraTitle: String,
         extraPlaylist: String
+    ): String
+
+    @JvmStatic external fun nativeMatchLocalLibraryJson(
+        query: String,
+        playlistsJson: String,
+        tracksJson: String,
+        topK: Int
+    ): String
+
+    @JvmStatic external fun nativeCompareRequestedSongsJson(
+        requestedQueriesJson: String,
+        tracksJson: String
+    ): String
+
+    @JvmStatic external fun nativeDetectWakeWordJson(
+        transcript: String,
+        customWakeWord: String
+    ): String
+
+    // --- Personal Voice Match Enrollment & Banded DTW Wake-Word Engine ---
+    @JvmStatic external fun nativeExtractVoiceSampleJson(pcm16: ShortArray): String
+    @JvmStatic external fun nativeBuildVoiceProfileJson(
+        wakeWord: String,
+        templatesJson: String
+    ): String?
+    @JvmStatic external fun nativeMatchLiveVoiceJson(
+        pcm16: ShortArray,
+        profileJson: String,
+        sensitivityOffset: Float
+    ): String
+
+    // --- Public Track Popularity & Valuation Ranking (Deezer + ListenBrainz) ---
+    @JvmStatic external fun nativeRankArtistTopTracksJson(
+        rawArtist: String,
+        downloadedJson: String,
+        limit: Int
+    ): String
+
+    @JvmStatic external fun nativeRankPlaylistTracksJson(
+        tracksJson: String
     ): String
 }

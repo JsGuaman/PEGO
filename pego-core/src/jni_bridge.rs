@@ -1,9 +1,10 @@
 use crate::{
-    audio_tagger, dlna, image_quality, lyrics, metadata_enricher, recommendations, title_cleaner,
-    voice_command, youtube_url, TrackDto,
+    assistant_matcher, audio_tagger, dlna, image_quality, lyrics, metadata_enricher,
+    recommendations, title_cleaner, track_ranking, voice_command, voice_match, youtube_url,
+    TrackDto,
 };
-use jni::objects::{JClass, JIntArray, JString};
-use jni::sys::{jboolean, jdouble, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{JClass, JIntArray, JShortArray, JString};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -584,6 +585,164 @@ pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_native
             if ep.trim().is_empty() { None } else { Some(ep.as_str()) },
         );
         let json = serde_json::to_string(&cmd).unwrap_or_default();
+        to_jstring(env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeMatchLocalLibraryJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    query: JString,
+    playlists_json: JString,
+    tracks_json: JString,
+    top_k: jint,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let q = get_string(env, &query);
+        let pl_str = get_string(env, &playlists_json);
+        let tr_str = get_string(env, &tracks_json);
+        let playlists: Vec<assistant_matcher::LocalPlaylistInput> =
+            serde_json::from_str(&pl_str).unwrap_or_default();
+        let tracks: Vec<assistant_matcher::LocalTrackInput> =
+            serde_json::from_str(&tr_str).unwrap_or_default();
+        let report =
+            assistant_matcher::match_local_library(&q, &playlists, &tracks, top_k.max(1) as usize);
+        let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeCompareRequestedSongsJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    requested_queries_json: JString,
+    tracks_json: JString,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let req_str = get_string(env, &requested_queries_json);
+        let tr_str = get_string(env, &tracks_json);
+        let requested: Vec<String> = serde_json::from_str(&req_str).unwrap_or_default();
+        let tracks: Vec<assistant_matcher::LocalTrackInput> =
+            serde_json::from_str(&tr_str).unwrap_or_default();
+        let report = assistant_matcher::compare_requested_songs(&requested, &tracks);
+        let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeDetectWakeWordJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    transcript: JString,
+    custom_wake_word: JString,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let tr = get_string(env, &transcript);
+        let ww = get_string(env, &custom_wake_word);
+        let res = assistant_matcher::detect_wake_word(&tr, &ww);
+        let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+// --- Personal Voice Match Enrollment & Banded DTW Wake-Word Engine ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeExtractVoiceSampleJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    pcm16: JShortArray,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let len = env.get_array_length(&pcm16).unwrap_or(0) as usize;
+        let mut buf = vec![0_i16; len];
+        if len > 0 && env.get_short_array_region(&pcm16, 0, &mut buf).is_err() {
+            return to_jstring(env, r#"{"accepted":false,"reason":"Error leyendo audio"}"#);
+        }
+        let res = voice_match::extract_enrollment_sample(&buf);
+        let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeBuildVoiceProfileJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    wake_word: JString,
+    templates_json: JString,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let ww = get_string(env, &wake_word);
+        let t_str = get_string(env, &templates_json);
+        let templates: Vec<voice_match::VoiceTemplate> =
+            serde_json::from_str(&t_str).unwrap_or_default();
+        let res = voice_match::build_voice_profile(&ww, templates)
+            .and_then(|p| serde_json::to_string(&p).ok());
+        to_optional_jstring(env, res)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeMatchLiveVoiceJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    pcm16: JShortArray,
+    profile_json: JString,
+    sensitivity_offset: jfloat,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let len = env.get_array_length(&pcm16).unwrap_or(0) as usize;
+        let mut buf = vec![0_i16; len];
+        if len > 0 && env.get_short_array_region(&pcm16, 0, &mut buf).is_err() {
+            return to_jstring(env, r#"{"matched":false,"bestSimilarity":0.0}"#);
+        }
+        let p_str = get_string(env, &profile_json);
+        let profile: voice_match::VoiceMatchProfile = match serde_json::from_str(&p_str) {
+            Ok(p) => p,
+            Err(_) => return to_jstring(env, r#"{"matched":false,"bestSimilarity":0.0}"#),
+        };
+        let score = voice_match::match_live_audio(&buf, &profile, sensitivity_offset);
+        let json = serde_json::to_string(&score).unwrap_or_else(|_| "{}".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+// --- Public Track Popularity & Valuation Ranking (Deezer Rank + ListenBrainz) ---
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeRankArtistTopTracksJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw_artist: JString,
+    downloaded_json: JString,
+    limit: jint,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let artist = get_string(env, &raw_artist);
+        let dl_str = get_string(env, &downloaded_json);
+        let downloaded: Vec<TrackDto> = serde_json::from_str(&dl_str).unwrap_or_default();
+        let ranked =
+            track_ranking::rank_artist_top_tracks(&artist, &downloaded, limit.max(1) as usize);
+        let json = serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string());
+        to_jstring(env, &json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pego_music_core_nativebridge_PegoRustCore_nativeRankPlaylistTracksJson(
+    mut env: JNIEnv,
+    _class: JClass,
+    tracks_json: JString,
+) -> jstring {
+    safe_jstring(&mut env, |env| {
+        let tr_str = get_string(env, &tracks_json);
+        let tracks: Vec<TrackDto> = serde_json::from_str(&tr_str).unwrap_or_default();
+        let ranked = track_ranking::rank_tracks_by_public_score(&tracks);
+        let json = serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string());
         to_jstring(env, &json)
     })
 }

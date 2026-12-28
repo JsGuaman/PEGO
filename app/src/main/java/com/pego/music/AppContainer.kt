@@ -1,7 +1,12 @@
 package com.pego.music
 
 import android.content.Context
+import com.pego.music.assistant.AssistantLlmClient
+import com.pego.music.assistant.AssistantPreferences
+import com.pego.music.assistant.PegoAssistantEngine
+import com.pego.music.assistant.PegoMcpServer
 import com.pego.music.core.network.OkHttpDownloader
+import com.pego.music.core.update.AppUpdateManager
 import com.pego.music.data.audio.AudioTrimmer
 import com.pego.music.data.download.DownloadOrchestrator
 import com.pego.music.data.extractor.YouTubeExtractorRepository
@@ -31,5 +36,29 @@ class AppContainer(context: Context) {
     val downloadOrchestrator = DownloadOrchestrator(appContext, database.pegoDao())
     val playerController = PlayerController(appContext, extractorRepo)
     val castDeviceManager = CastDeviceManager(appContext, extractorRepo)
+    val updateManager = AppUpdateManager(appContext, httpClient)
     val voiceCommandRouter = VoiceCommandRouter(database.pegoDao(), extractorRepo, recommendationEngine)
+    val assistantPreferences = AssistantPreferences(appContext)
+    val assistantLlmClient = AssistantLlmClient(httpClient)
+    val pegoMcpServer = PegoMcpServer(
+        dao = database.pegoDao(),
+        playerController = playerController,
+        castDeviceManager = castDeviceManager,
+        downloadOrchestrator = downloadOrchestrator,
+        extractorRepo = extractorRepo,
+        recommendationEngine = recommendationEngine,
+        voiceCommandRouter = voiceCommandRouter
+    )
+    val assistantEngine = PegoAssistantEngine(
+        dao = database.pegoDao(),
+        playerController = playerController,
+        castDeviceManager = castDeviceManager,
+        downloadOrchestrator = downloadOrchestrator,
+        extractorRepo = extractorRepo,
+        recommendationEngine = recommendationEngine,
+        voiceCommandRouter = voiceCommandRouter,
+        preferences = assistantPreferences,
+        llmClient = assistantLlmClient,
+        mcpServer = pegoMcpServer
+    )
 }

@@ -25,7 +25,9 @@ data class TrackItem(
     val plainLyrics: String? = null,
     val syncedLyrics: String? = null,
     val downloadStatus: DownloadStatus = DownloadStatus.NONE,
-    val downloadProgress: Int = 0
+    val downloadProgress: Int = 0,
+    val publicScore: Int = 0,
+    val publicStatsLabel: String = ""
 ) {
     val bestCoverUrl: String
         get() = hdCoverUrl.ifBlank { thumbnailUrl }

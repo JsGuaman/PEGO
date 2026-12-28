@@ -78,6 +78,84 @@ class RecommendationEngine(
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Public valuation ranking for an artist combining Deezer live `rank` +
+     * ListenBrainz (`metabrainz/listenbrainz-server`) global listen & listener statistics.
+     */
+    suspend fun rankArtistTopTracks(
+        rawArtist: String,
+        downloadedTracks: List<TrackItem>,
+        limit: Int = 20
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        val targetArtist = TitleCleaner.extractPrimaryArtist(rawArtist)
+        if (targetArtist.isBlank()) return@withContext emptyList()
+
+        runCatching {
+            val resultJson = PegoRustCore.nativeRankArtistTopTracksJson(
+                rawArtist = rawArtist,
+                downloadedJson = encodeTrackList(downloadedTracks).toString(),
+                limit = limit
+            )
+            decodeRankedTrackList(resultJson, downloadedTracks)
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Scores and sorts an arbitrary list of tracks (e.g., a local playlist) by public valuation
+     * using Deezer live `rank` + cached ListenBrainz popularity counts.
+     */
+    suspend fun rankTracksByPublicScore(
+        tracks: List<TrackItem>
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        if (tracks.isEmpty()) return@withContext emptyList()
+        runCatching {
+            val resultJson = PegoRustCore.nativeRankPlaylistTracksJson(
+                tracksJson = encodeTrackList(tracks).toString()
+            )
+            decodeRankedTrackList(resultJson, tracks)
+        }.getOrDefault(tracks)
+    }
+
+    private fun decodeRankedTrackList(
+        jsonStr: String,
+        referenceTracks: List<TrackItem>
+    ): List<TrackItem> {
+        val byId = referenceTracks.associateBy { it.id }
+        val arr = JSONArray(jsonStr)
+        return (0 until arr.length()).mapNotNull { i ->
+            val wrapper = arr.optJSONObject(i) ?: return@mapNotNull null
+            val obj = wrapper.optJSONObject("track") ?: return@mapNotNull null
+            val id = obj.optString("id", "")
+            val title = obj.optString("title", "")
+            if (id.isBlank() || title.isBlank()) return@mapNotNull null
+
+            val score = wrapper.optInt("publicScore", 0)
+            val statsLabel = wrapper.optString("statsLabel", "")
+            val existing = byId[id]
+            if (existing != null) {
+                existing.copy(
+                    publicScore = score,
+                    publicStatsLabel = statsLabel
+                )
+            } else {
+                TrackItem(
+                    id = id,
+                    title = title,
+                    cleanTitle = obj.optString("cleanTitle", title),
+                    artist = obj.optString("artist", ""),
+                    album = obj.optString("album", ""),
+                    year = obj.optString("year", ""),
+                    durationSeconds = obj.optLong("durationSeconds", 0L),
+                    thumbnailUrl = obj.optString("thumbnailUrl", ""),
+                    hdCoverUrl = obj.optString("hdCoverUrl", ""),
+                    sourceUrl = obj.optString("sourceUrl", ""),
+                    publicScore = score,
+                    publicStatsLabel = statsLabel
+                )
+            }
+        }
+    }
+
     private fun encodeTrackList(tracks: List<TrackItem>): JSONArray {
         return JSONArray().apply {
             tracks.forEach { t ->

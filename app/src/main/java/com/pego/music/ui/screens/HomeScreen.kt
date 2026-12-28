@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -77,7 +78,8 @@ fun HomeScreen(
     onPlayTrack: (TrackItem, List<TrackItem>) -> Unit,
     onDownloadTrack: (TrackItem) -> Unit,
     onAddToPlaylist: (TrackItem) -> Unit,
-    onArtistClick: (String) -> Unit
+    onArtistClick: (String) -> Unit,
+    onOpenJarvis: () -> Unit = {}
 ) {
     var topQuery by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
@@ -96,42 +98,64 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item(span = { GridItemSpan(2) }, contentType = "search_bar") {
-            OutlinedTextField(
-                value = topQuery,
-                onValueChange = { topQuery = it },
-                placeholder = { Text("Buscar") },
-                singleLine = true,
-                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                trailingIcon = {
-                    IconButton(onClick = {
-                        val clip = clipboard.getText()?.text.orEmpty()
-                        if (clip.isNotBlank()) {
-                            topQuery = clip
-                            keyboard?.hide()
-                            onSearchSubmit(clip)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = topQuery,
+                    onValueChange = { topQuery = it },
+                    placeholder = { Text("Buscar") },
+                    singleLine = true,
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            val clip = clipboard.getText()?.text.orEmpty()
+                            if (clip.isNotBlank()) {
+                                topQuery = clip
+                                keyboard?.hide()
+                                onSearchSubmit(clip)
+                            }
+                        }) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = "Pegar")
                         }
-                    }) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = "Pegar")
-                    }
-                },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(
-                    onSearch = {
-                        if (topQuery.isNotBlank()) {
-                            keyboard?.hide()
-                            onSearchSubmit(topQuery)
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = {
+                            if (topQuery.isNotBlank()) {
+                                keyboard?.hide()
+                                onSearchSubmit(topQuery)
+                            }
                         }
-                    }
-                ),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = PegoCard,
-                    unfocusedContainerColor = PegoCard,
-                    focusedBorderColor = PegoGreen,
-                    unfocusedBorderColor = Color.Transparent
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = PegoCard,
+                        unfocusedContainerColor = PegoCard,
+                        focusedBorderColor = PegoGreen,
+                        unfocusedBorderColor = Color.Transparent
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                )
+
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PegoGreen.copy(alpha = 0.16f))
+                        .clickable(onClick = onOpenJarvis),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = "PEGO Jarvis",
+                        tint = PegoGreen,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
         }
 
         if (playlists.isNotEmpty()) {

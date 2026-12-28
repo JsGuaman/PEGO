@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -14,13 +15,21 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -28,17 +37,25 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.pego.music.assistant.JarvisAssistantActivity
+import com.pego.music.assistant.WakeWordService
+import com.pego.music.core.update.AppUpdateInfo
 import com.pego.music.data.extractor.YouTubeUrlParser
+import kotlinx.coroutines.launch
 import com.pego.music.domain.model.TrackItem
 import com.pego.music.ui.PegoViewModel
 import com.pego.music.ui.components.AddToPlaylistDialog
@@ -75,23 +92,41 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         askRuntimePermissionsIfNeeded()
 
+        val assistantCfg = (application as PegoApp).container.assistantEngine.getConfig()
+        if (assistantCfg.wakeWordEnabled &&
+            com.pego.music.assistant.VoiceProfileStore.hasProfile(this) &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            WakeWordService.start(this)
+        }
+
         val initialSharedUrl = extractUrlFromIntent(intent)
         val initialVoiceHandled = dispatchVoiceIntentIfPresent(intent)
+        val openFullFromJarvis = intent?.getBooleanExtra(JarvisAssistantActivity.EXTRA_OPEN_FULL_PLAYER, false) == true
 
         setContent {
             PegoTheme {
                 var selectedTab by remember {
                     mutableIntStateOf(if (initialSharedUrl != null) 1 else 0)
                 }
-                var showFullPlayer by remember { mutableStateOf(initialVoiceHandled) }
+                var showFullPlayer by remember { mutableStateOf(initialVoiceHandled || openFullFromJarvis) }
                 var showConnectDevices by remember { mutableStateOf(false) }
                 var showQueueSheet by remember { mutableStateOf(false) }
                 var trackForPlaylist by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForTrim by remember { mutableStateOf<TrackItem?>(null) }
                 var trackForCover by remember { mutableStateOf<TrackItem?>(null) }
                 var showCreatePlaylist by remember { mutableStateOf(false) }
+                var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+                var isDownloadingUpdate by remember { mutableStateOf(false) }
+                var updateDownloadProgress by remember { mutableIntStateOf(0) }
+                val uiScope = rememberCoroutineScope()
 
                 val snackbarHostState = remember { SnackbarHostState() }
+
+                LaunchedEffect(Unit) {
+                    val updater = (application as PegoApp).container.updateManager
+                    availableUpdate = updater.checkForUpdate(force = false)
+                }
 
                 val searchState by viewModel.mergedSearchState.collectAsState()
                 val playbackState by viewModel.playbackState.collectAsState()
@@ -202,7 +237,10 @@ class MainActivity : ComponentActivity() {
                                 onPlayTrack = viewModel::playTrack,
                                 onDownloadTrack = viewModel::downloadSingleTrack,
                                 onAddToPlaylist = { trackForPlaylist = it },
-                                onArtistClick = viewModel::openArtistPage
+                                onArtistClick = viewModel::openArtistPage,
+                                onOpenJarvis = {
+                                    startActivity(Intent(this@MainActivity, JarvisAssistantActivity::class.java))
+                                }
                             )
 
                             1 -> SearchScreen(
@@ -367,6 +405,105 @@ class MainActivity : ComponentActivity() {
                         onSearchInternet = { q -> viewModel.searchCoversFromInternet(q) },
                         onApplyUrl = { url -> viewModel.applyCoverFromUrl(syncedTarget, url) },
                         onApplyGalleryUri = { uri -> viewModel.applyCoverFromGalleryUri(syncedTarget, uri) }
+                    )
+                }
+
+                availableUpdate?.let { updateInfo ->
+                    val updater = (application as PegoApp).container.updateManager
+                    AlertDialog(
+                        onDismissRequest = {
+                            if (!isDownloadingUpdate) {
+                                updater.dismissTag(updateInfo.latestVersion)
+                                availableUpdate = null
+                            }
+                        },
+                        containerColor = PegoSurface,
+                        title = {
+                            Text(
+                                text = "Nueva versión de PEGO (${updateInfo.latestVersion})",
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (updateInfo.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        text = updateInfo.releaseNotes.take(450),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PegoTextSecondary
+                                    )
+                                } else {
+                                    Text(
+                                        text = "Hay una actualización disponible en GitHub Releases. Tus playlists y descargas se conservan.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PegoTextSecondary
+                                    )
+                                }
+                                if (isDownloadingUpdate) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    LinearProgressIndicator(
+                                        progress = { updateDownloadProgress / 100f },
+                                        color = PegoGreen,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "Descargando APK... $updateDownloadProgress%",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PegoGreen
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                enabled = !isDownloadingUpdate,
+                                onClick = {
+                                    val apkUrl = updateInfo.apkDownloadUrl
+                                    if (apkUrl.isNullOrBlank()) {
+                                        runCatching {
+                                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateInfo.htmlUrl)))
+                                        }
+                                        availableUpdate = null
+                                    } else {
+                                        isDownloadingUpdate = true
+                                        updateDownloadProgress = 0
+                                        uiScope.launch {
+                                            val file = updater.downloadUpdateApk(apkUrl) { pct ->
+                                                updateDownloadProgress = pct
+                                            }
+                                            isDownloadingUpdate = false
+                                            if (file != null) {
+                                                val launched = updater.launchApkInstaller(this@MainActivity, file)
+                                                if (!launched) {
+                                                    snackbarHostState.showSnackbar("Permite instalar apps desde PEGO y vuelve a intentar.")
+                                                } else {
+                                                    availableUpdate = null
+                                                }
+                                            } else {
+                                                runCatching {
+                                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(updateInfo.htmlUrl)))
+                                                }
+                                                availableUpdate = null
+                                            }
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = PegoGreen, contentColor = Color.Black)
+                            ) {
+                                Text("Actualizar", fontWeight = FontWeight.Bold)
+                            }
+                        },
+                        dismissButton = {
+                            if (!isDownloadingUpdate) {
+                                TextButton(onClick = {
+                                    updater.dismissTag(updateInfo.latestVersion)
+                                    availableUpdate = null
+                                }) {
+                                    Text("Luego", color = PegoTextSecondary)
+                                }
+                            }
+                        }
                     )
                 }
             }

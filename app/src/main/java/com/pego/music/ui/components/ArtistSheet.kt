@@ -52,7 +52,8 @@ fun ArtistSheet(
     onTrimTrack: (TrackItem) -> Unit,
     onDeleteTrack: (TrackItem) -> Unit
 ) {
-    val allArtistTracks = state.downloadedTracks + state.recommendedTracks
+    val allArtistTracks = (state.topRatedTracks + state.downloadedTracks + state.recommendedTracks)
+        .distinctBy { it.id }
 
     BackHandler(onBack = onDismiss)
 
@@ -114,7 +115,33 @@ fun ArtistSheet(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 120.dp)
         ) {
+            if (state.topRatedTracks.isNotEmpty() || state.isLoadingRecommendations) {
+                item(contentType = "header_top_rated") {
+                    Text(
+                        text = "Más valoradas por el público",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = PegoGreen,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                }
+                if (state.topRatedTracks.isNotEmpty()) {
+                    items(state.topRatedTracks, key = { "top_${it.id}" }, contentType = { "track" }) { track ->
+                        TrackRow(
+                            track = track,
+                            isPlaying = track.id == currentTrackId,
+                            onClick = { onPlayTrack(track, state.topRatedTracks) },
+                            onDownloadClick = { onDownloadTrack(track) },
+                            onAddToPlaylist = { onAddToPlaylist(track) },
+                            onEditCover = if (track.isDownloaded) ({ onEditCover(track) }) else null,
+                            onTrimTrack = if (track.isDownloaded) ({ onTrimTrack(track) }) else null,
+                            onDeleteTrack = if (track.isDownloaded) ({ onDeleteTrack(track) }) else null
+                        )
+                    }
+                }
+            }
+
             item(contentType = "header") {
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "Descargadas (${state.downloadedTracks.size})",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),

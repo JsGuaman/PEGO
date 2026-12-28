@@ -1,0 +1,6 @@
+• Public v1.0.0 release powered by native Rust core (pego-core)
+• "Oye PEGO" voice assistant with 3-sample personal Voice Match in an isolated process
+• Embedded 17-tool MCP AI Agent (BYOK Google Gemini / Ollama / OpenAI-compatible)
+• Public track valuation ranking for artists and playlists (Deezer + ListenBrainz)
+• Pure-Rust DLNA/UPnP casting + Bluetooth/Alexa switcher
+• Built-in GitHub Releases updater

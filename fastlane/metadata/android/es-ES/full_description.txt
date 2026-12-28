@@ -1,0 +1,9 @@
+PEGO es un reproductor musical open-source para Android impulsado por un núcleo nativo en Rust (pego-core) y Jetpack Media3.
+
+Características destacadas:
+• Núcleo nativo en Rust: limpieza de metadatos, etiquetado MP4/MP3/FLAC/OGG con lofty, validación de portadas HD por PSNR, motor fonético y ranking público.
+• Asistente de voz "Oye PEGO" (Voice Match + Agente LLM MCP): entrena tu propia voz con 3 muestras (100% offline en Rust), ejecuta órdenes al instante o activa el modo Agente MCP (17 herramientas) con Google Gemini u Ollama para controlar toda la app con lenguaje natural.
+• Valoración pública de canciones: descubre las canciones mejor valoradas de cada artista y ordena tus playlists combinando Deezer rank + ListenBrainz.
+• Transmisión Cast y Bluetooth/Alexa: servidor HTTP Range + DLNA/UPnP nativo en Rust y selector rápido de salida de audio.
+• Descargas offline, letras sincronizadas (LRCLIB), editor de portadas HD y recortador nativo sin anuncios ni rastreo.
+• Actualizador integrado desde GitHub Releases y soporte para Obtainium.

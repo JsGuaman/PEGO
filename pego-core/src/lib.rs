@@ -1,3 +1,4 @@
+pub mod assistant_matcher;
 pub mod audio_tagger;
 pub mod dlna;
 pub mod image_quality;
@@ -6,7 +7,9 @@ pub mod lyrics;
 pub mod metadata_enricher;
 pub mod recommendations;
 pub mod title_cleaner;
+pub mod track_ranking;
 pub mod voice_command;
+pub mod voice_match;
 pub mod youtube_url;
 
 use serde::{Deserialize, Serialize};
