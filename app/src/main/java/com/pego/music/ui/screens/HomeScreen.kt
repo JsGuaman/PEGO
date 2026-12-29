@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,7 +80,8 @@ fun HomeScreen(
     onDownloadTrack: (TrackItem) -> Unit,
     onAddToPlaylist: (TrackItem) -> Unit,
     onArtistClick: (String) -> Unit,
-    onOpenJarvis: () -> Unit = {}
+    onOpenJarvis: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {}
 ) {
     var topQuery by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
@@ -153,6 +155,22 @@ fun HomeScreen(
                         contentDescription = "PEGO Jarvis",
                         tint = PegoGreen,
                         modifier = Modifier.size(26.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(PegoCard)
+                        .clickable(onClick = onOpenAppSettings),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Actualizaciones y fuentes",
+                        tint = PegoTextSecondary,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             }

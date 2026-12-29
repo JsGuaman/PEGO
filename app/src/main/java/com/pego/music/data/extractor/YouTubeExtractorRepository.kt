@@ -6,7 +6,10 @@ import com.pego.music.domain.model.PlaylistPreview
 import com.pego.music.domain.model.TrackItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
@@ -15,7 +18,9 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.util.concurrent.ConcurrentHashMap
 
-class YouTubeExtractorRepository {
+class YouTubeExtractorRepository(
+    private val sourceConfigManager: AudioSourceConfigManager? = null
+) {
 
     private data class CachedStreams(
         val downloadUrl: String,
@@ -26,6 +31,7 @@ class YouTubeExtractorRepository {
     )
 
     private val streamCache = ConcurrentHashMap<String, CachedStreams>()
+    private val resolvedFallbackCache = ConcurrentHashMap<String, Pair<ResolvedAudioStream, Long>>()
 
     suspend fun searchMusic(
         query: String,
@@ -93,13 +99,66 @@ class YouTubeExtractorRepository {
     /**
      * Resolves the highest-bitrate M4A audio URL (used by DownloadWorker).
      */
-    suspend fun resolveBestM4aAudioUrl(videoUrl: String): String = withContext(Dispatchers.IO) {
+    suspend fun resolveBestM4aAudioUrl(videoUrl: String): String =
+        resolveBestDownloadAudioWithHeaders(videoUrl).url
+
+    /**
+     * Resolves the highest-bitrate audio URL + exact User-Agent for downloading,
+     * with automatic 4-layer anti-403 fallback.
+     */
+    suspend fun resolveBestDownloadAudioWithHeaders(
+        videoUrl: String,
+        artist: String = "",
+        title: String = ""
+    ): ResolvedAudioStream = withContext(Dispatchers.IO) {
+        val videoId = extractVideoId(videoUrl)
         val cached = streamCache[videoUrl]
         if (cached != null && System.currentTimeMillis() - cached.cachedAtMs < STREAM_CACHE_TTL_MS) {
-            return@withContext cached.downloadUrl
+            if (isStreamUrlReachable(cached.downloadUrl, OkHttpDownloader.USER_AGENT)) {
+                return@withContext ResolvedAudioStream(
+                    url = cached.downloadUrl,
+                    userAgent = OkHttpDownloader.USER_AGENT,
+                    sourceLabel = "NewPipe"
+                )
+            }
         }
-        val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-        cacheFromStreamInfo(videoUrl, info).downloadUrl
+
+        // Layer 1: Fresh NewPipeExtractor M4A
+        val newPipeEntry = runCatching {
+            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+            cacheFromStreamInfo(videoUrl, info)
+        }.getOrNull()
+
+        if (newPipeEntry != null && isStreamUrlReachable(newPipeEntry.downloadUrl, OkHttpDownloader.USER_AGENT)) {
+            return@withContext ResolvedAudioStream(
+                url = newPipeEntry.downloadUrl,
+                userAgent = OkHttpDownloader.USER_AGENT,
+                sourceLabel = "NewPipe"
+            )
+        }
+
+        // Layer 2: Direct InnerTube multi-client (prefer M4A for clean MP4 tagging)
+        if (videoId.length == 11) {
+            resolveViaInnerTubeClients(videoId, preferM4a = true)?.let { return@withContext it }
+            // Layer 3: Daily-verified Piped / Invidious instances
+            resolveViaExternalInstances(videoId, preferM4a = true)?.let { return@withContext it }
+        }
+
+        // Layer 4: Independent SoundCloud fallback
+        if (title.isNotBlank() || artist.isNotBlank()) {
+            resolveViaSoundCloud(artist, title)?.let { return@withContext it }
+        }
+
+        // Last resort: return NewPipe's URL even if probe was inconclusive
+        newPipeEntry?.let {
+            return@withContext ResolvedAudioStream(
+                url = it.downloadUrl,
+                userAgent = OkHttpDownloader.USER_AGENT,
+                sourceLabel = "NewPipe"
+            )
+        }
+
+        throw IllegalStateException("No se encontró ninguna fuente de audio disponible para $videoUrl")
     }
 
     /**
@@ -109,58 +168,445 @@ class YouTubeExtractorRepository {
     suspend fun resolveFastStreamingAudioUrl(videoUrl: String): String =
         resolveStreamingAudioUrl(videoUrl = videoUrl, attempt = 0)
 
-    /**
-     * Multi-attempt self-healing stream resolver:
-     * - attempt == 0: fast path returning cached/primary direct audio URL
-     * - attempt == 1: tries alternate audio codecs/itags (e.g., Opus/WebM vs M4A) verified via Range probe
-     * - attempt >= 2: purges cache, fetches fresh StreamInfo tokens, and probes candidates for HTTP 200/206
-     */
     suspend fun resolveStreamingAudioUrl(videoUrl: String, attempt: Int = 0): String =
-        withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
-            val cached = streamCache[videoUrl]?.takeIf { now - it.cachedAtMs < STREAM_CACHE_TTL_MS }
+        resolveStreamingAudioWithHeaders(videoUrl = videoUrl, attempt = attempt).url
 
-            if (attempt == 0 && cached != null) {
-                return@withContext cached.fastStreamUrl
+    /**
+     * 4-Layer self-healing stream resolver with exact per-source User-Agent headers:
+     * - attempt == 0: Layer 1 fast path (cached or fresh NewPipe); falls through to Layers 2-4 if Layer 1 throws
+     * - attempt == 1: Layer 1 alternate codec + Layer 2 InnerTube multi-client (ANDROID/IOS/ANDROID_VR/TV)
+     * - attempt == 2: Purges cache, tries fresh Layer 2 InnerTube + Layer 3 daily-verified Piped & Invidious
+     * - attempt >= 3: Layer 3 external instances + Layer 4 independent SoundCloud fallback
+     */
+    suspend fun resolveStreamingAudioWithHeaders(
+        videoUrl: String,
+        artist: String = "",
+        title: String = "",
+        attempt: Int = 0
+    ): ResolvedAudioStream = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val videoId = extractVideoId(videoUrl)
+
+        if (attempt == 0) {
+            val cachedFallback = resolvedFallbackCache[videoUrl]
+                ?.takeIf { now - it.second < STREAM_CACHE_TTL_MS }
+            if (cachedFallback != null) {
+                return@withContext cachedFallback.first
             }
 
-            if (attempt == 1 && cached != null && cached.candidateStreamUrls.size > 1) {
+            val cached = streamCache[videoUrl]?.takeIf { now - it.cachedAtMs < STREAM_CACHE_TTL_MS }
+            if (cached != null) {
+                return@withContext ResolvedAudioStream(
+                    url = cached.fastStreamUrl,
+                    userAgent = OkHttpDownloader.USER_AGENT,
+                    sourceLabel = "NewPipe"
+                )
+            }
+
+            // Fast Layer 1 extraction; if NewPipe itself fails, seamlessly escalate through Layers 2 -> 3 -> 4
+            val fresh = runCatching {
+                val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                cacheFromStreamInfo(videoUrl, info)
+            }.getOrNull()
+
+            if (fresh != null) {
+                return@withContext ResolvedAudioStream(
+                    url = fresh.fastStreamUrl,
+                    userAgent = OkHttpDownloader.USER_AGENT,
+                    sourceLabel = "NewPipe"
+                )
+            }
+
+            if (videoId.length == 11) {
+                resolveViaInnerTubeClients(videoId, preferM4a = false)?.let {
+                    resolvedFallbackCache[videoUrl] = it to now
+                    return@withContext it
+                }
+                resolveViaExternalInstances(videoId, preferM4a = false)?.let {
+                    resolvedFallbackCache[videoUrl] = it to now
+                    return@withContext it
+                }
+            }
+            if (title.isNotBlank() || artist.isNotBlank()) {
+                resolveViaSoundCloud(artist, title)?.let {
+                    resolvedFallbackCache[videoUrl] = it to now
+                    return@withContext it
+                }
+            }
+            throw IllegalStateException("No se pudo resolver audio para $videoUrl")
+        }
+
+        // Self-healing retry path (attempt >= 1): clear stale fallback cache first
+        resolvedFallbackCache.remove(videoUrl)
+
+        if (attempt == 1) {
+            // Try Layer 2 InnerTube multi-client FIRST on 403/Source error (fastest & most reliable recovery)
+            if (videoId.length == 11) {
+                resolveViaInnerTubeClients(videoId, preferM4a = false)?.let {
+                    resolvedFallbackCache[videoUrl] = it to now
+                    return@withContext it
+                }
+            }
+
+            // Try alternate cached NewPipe audio codecs (e.g., Opus vs M4A)
+            val cached = streamCache[videoUrl]?.takeIf { now - it.cachedAtMs < STREAM_CACHE_TTL_MS }
+            if (cached != null && cached.candidateStreamUrls.size > 1) {
                 for (candidate in cached.candidateStreamUrls.drop(1)) {
-                    if (isStreamUrlReachable(candidate)) {
-                        return@withContext candidate
+                    if (isStreamUrlReachable(candidate, OkHttpDownloader.USER_AGENT)) {
+                        return@withContext ResolvedAudioStream(
+                            url = candidate,
+                            userAgent = OkHttpDownloader.USER_AGENT,
+                            sourceLabel = "NewPipe-Alt"
+                        )
                     }
                 }
             }
+        }
 
-            // Force fresh StreamInfo extraction to obtain non-expired signatures/tokens
-            streamCache.remove(videoUrl)
-            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-            val fresh = cacheFromStreamInfo(videoUrl, info)
-
-            if (attempt == 0) {
-                return@withContext fresh.fastStreamUrl
-            }
-
-            for (candidate in fresh.candidateStreamUrls) {
-                if (isStreamUrlReachable(candidate)) {
-                    return@withContext candidate
+        if (attempt == 2) {
+            // Layer 3: Daily-verified Piped & Invidious instances
+            if (videoId.length == 11) {
+                resolveViaExternalInstances(videoId, preferM4a = false)?.let {
+                    resolvedFallbackCache[videoUrl] = it to now
+                    return@withContext it
                 }
             }
-            fresh.fastStreamUrl
+
+            // Fresh NewPipe extraction with Range probe
+            streamCache.remove(videoUrl)
+            val fresh = runCatching {
+                val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                cacheFromStreamInfo(videoUrl, info)
+            }.getOrNull()
+            if (fresh != null) {
+                for (candidate in fresh.candidateStreamUrls) {
+                    if (isStreamUrlReachable(candidate, OkHttpDownloader.USER_AGENT)) {
+                        return@withContext ResolvedAudioStream(
+                            url = candidate,
+                            userAgent = OkHttpDownloader.USER_AGENT,
+                            sourceLabel = "NewPipe-Fresh"
+                        )
+                    }
+                }
+            }
         }
+
+        // Attempt >= 3 (or fallback if attempt 1/2 couldn't find reachable stream):
+        // Try Layer 4 independent SoundCloud first, then any remaining InnerTube / External instance
+        if (title.isNotBlank() || artist.isNotBlank()) {
+            resolveViaSoundCloud(artist, title)?.let {
+                resolvedFallbackCache[videoUrl] = it to now
+                return@withContext it
+            }
+        }
+        if (videoId.length == 11) {
+            resolveViaInnerTubeClients(videoId, preferM4a = false)?.let {
+                resolvedFallbackCache[videoUrl] = it to now
+                return@withContext it
+            }
+            resolveViaExternalInstances(videoId, preferM4a = false)?.let {
+                resolvedFallbackCache[videoUrl] = it to now
+                return@withContext it
+            }
+        }
+
+        // Absolute last resort: fresh NewPipe fast URL
+        streamCache.remove(videoUrl)
+        val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+        val fresh = cacheFromStreamInfo(videoUrl, info)
+        ResolvedAudioStream(
+            url = fresh.fastStreamUrl,
+            userAgent = OkHttpDownloader.USER_AGENT,
+            sourceLabel = "NewPipe"
+        )
+    }
 
     fun invalidateStreamCache(videoUrl: String) {
         if (videoUrl.isNotBlank()) {
             streamCache.remove(videoUrl)
+            resolvedFallbackCache.remove(videoUrl)
         }
     }
 
-    private fun isStreamUrlReachable(url: String): Boolean {
+    /**
+     * Layer 2: Direct InnerTube `/youtubei/v1/player` using daily-updated client configs
+     * (ANDROID, IOS, ANDROID_VR, TVHTML5_SIMPLY_EMBEDDED_PLAYER) with exact matching User-Agent.
+     */
+    private fun resolveViaInnerTubeClients(
+        videoId: String,
+        preferM4a: Boolean
+    ): ResolvedAudioStream? {
+        val clients = sourceConfigManager?.orderedInnerTubeClients()
+            ?: AudioSourceConfigManager.builtInFallbackConfig().innertubeClients
+        val http = OkHttpDownloader.getInstance().client
+        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+        for (cfg in clients.take(4)) {
+            val healthKey = "it:${cfg.name}"
+            if (sourceConfigManager?.isInCooldown(healthKey) == true) continue
+
+            val clientJson = JSONObject().apply {
+                put("clientName", cfg.clientName)
+                put("clientVersion", cfg.clientVersion)
+                put("hl", "en")
+                put("gl", "US")
+                cfg.deviceMake?.let { put("deviceMake", it) }
+                cfg.deviceModel?.let { put("deviceModel", it) }
+                cfg.osName?.let { put("osName", it) }
+                cfg.osVersion?.let { put("osVersion", it) }
+                cfg.androidSdkVersion?.let { put("androidSdkVersion", it) }
+            }
+            val contextJson = JSONObject().apply {
+                put("client", clientJson)
+                cfg.thirdPartyEmbedUrl?.let {
+                    put("thirdParty", JSONObject().put("embedUrl", it))
+                }
+            }
+            val payload = JSONObject().apply {
+                put("context", contextJson)
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+            }.toString()
+
+            val req = Request.Builder()
+                .url("https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", cfg.userAgent)
+                .header("Content-Type", "application/json")
+                .header("X-YouTube-Client-Name", cfg.clientId)
+                .header("X-YouTube-Client-Version", cfg.clientVersion)
+                .post(payload.toRequestBody(jsonMediaType))
+                .build()
+
+            val resolvedUrl = runCatching {
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) return@use null
+                    val root = JSONObject(body)
+                    val streamingData = root.optJSONObject("streamingData") ?: return@use null
+                    val candidates = extractAudioCandidatesFromFormats(streamingData, preferM4a)
+                    candidates.firstOrNull { candidateUrl ->
+                        isStreamUrlReachable(candidateUrl, cfg.userAgent)
+                    }
+                }
+            }.getOrNull()
+
+            if (!resolvedUrl.isNullOrBlank()) {
+                sourceConfigManager?.recordSuccess(healthKey)
+                return ResolvedAudioStream(
+                    url = resolvedUrl,
+                    userAgent = cfg.userAgent,
+                    sourceLabel = "InnerTube-${cfg.name}"
+                )
+            } else {
+                sourceConfigManager?.recordFailure(healthKey)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Layer 3: Daily-verified Piped & Invidious instances ordered by runtime health + latency.
+     */
+    private fun resolveViaExternalInstances(
+        videoId: String,
+        preferM4a: Boolean
+    ): ResolvedAudioStream? {
+        val invidiousList = sourceConfigManager?.orderedInvidiousInstances()
+            ?: AudioSourceConfigManager.builtInFallbackConfig().invidiousInstances
+        val pipedList = sourceConfigManager?.orderedPipedInstances()
+            ?: AudioSourceConfigManager.builtInFallbackConfig().pipedInstances
+
+        // Interleave verified instances first (Invidious + Piped), cap at 4 total network probes for speed
+        val orderedTasks = mutableListOf<Pair<String, ExternalInstanceConfig>>()
+        invidiousList.filter { it.verified }.forEach { orderedTasks.add("inv" to it) }
+        pipedList.filter { it.verified }.forEach { orderedTasks.add("piped" to it) }
+        invidiousList.filter { !it.verified }.take(2).forEach { orderedTasks.add("inv" to it) }
+        pipedList.filter { !it.verified }.take(2).forEach { orderedTasks.add("piped" to it) }
+
+        val http = OkHttpDownloader.getInstance().client
+        for ((kind, inst) in orderedTasks.take(4)) {
+            val healthKey = "$kind:${inst.url}"
+            if (sourceConfigManager?.isInCooldown(healthKey) == true) continue
+
+            val url = if (kind == "inv") {
+                resolveFromInvidiousInstance(http, inst.url, videoId, preferM4a)
+            } else {
+                resolveFromPipedInstance(http, inst.url, videoId, preferM4a)
+            }
+
+            if (!url.isNullOrBlank()) {
+                sourceConfigManager?.recordSuccess(healthKey)
+                return ResolvedAudioStream(
+                    url = url,
+                    userAgent = OkHttpDownloader.USER_AGENT,
+                    sourceLabel = if (kind == "inv") "Invidious" else "Piped"
+                )
+            } else {
+                sourceConfigManager?.recordFailure(healthKey)
+            }
+        }
+        return null
+    }
+
+    private fun resolveFromInvidiousInstance(
+        http: okhttp3.OkHttpClient,
+        baseUrl: String,
+        videoId: String,
+        preferM4a: Boolean
+    ): String? {
+        val req = Request.Builder()
+            .url("$baseUrl/api/v1/videos/$videoId?fields=adaptiveFormats")
+            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .get()
+            .build()
+
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                val root = JSONObject(body)
+                val formats = root.optJSONArray("adaptiveFormats") ?: return@use null
+                val audioItems = mutableListOf<Triple<String, Boolean, Int>>()
+                for (i in 0 until formats.length()) {
+                    val f = formats.optJSONObject(i) ?: continue
+                    val type = f.optString("type", "")
+                    if (!type.startsWith("audio/", ignoreCase = true)) continue
+                    val rawUrl = f.optString("url", "").trim()
+                    if (!rawUrl.startsWith("http")) continue
+                    val isM4a = type.contains("mp4", ignoreCase = true) || type.contains("m4a", ignoreCase = true)
+                    val bitrate = f.optString("bitrate", "0").toIntOrNull() ?: 0
+                    audioItems.add(Triple(rawUrl, isM4a, bitrate))
+                }
+                val sorted = if (preferM4a) {
+                    audioItems.sortedWith(compareByDescending<Triple<String, Boolean, Int>> { it.second }.thenByDescending { it.third })
+                } else {
+                    audioItems.sortedByDescending { it.third }
+                }
+                sorted.firstOrNull { isStreamUrlReachable(it.first, OkHttpDownloader.USER_AGENT) }?.first
+            }
+        }.getOrNull()
+    }
+
+    private fun resolveFromPipedInstance(
+        http: okhttp3.OkHttpClient,
+        baseUrl: String,
+        videoId: String,
+        preferM4a: Boolean
+    ): String? {
+        val req = Request.Builder()
+            .url("$baseUrl/streams/$videoId")
+            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .get()
+            .build()
+
+        return runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty()
+                val root = JSONObject(body)
+                val streams = root.optJSONArray("audioStreams") ?: return@use null
+                val audioItems = mutableListOf<Triple<String, Boolean, Int>>()
+                for (i in 0 until streams.length()) {
+                    val s = streams.optJSONObject(i) ?: continue
+                    val rawUrl = s.optString("url", "").trim()
+                    if (!rawUrl.startsWith("http")) continue
+                    val mime = s.optString("mimeType", "")
+                    val isM4a = mime.contains("mp4", ignoreCase = true) || mime.contains("m4a", ignoreCase = true)
+                    val bitrate = s.optInt("bitrate", 0)
+                    audioItems.add(Triple(rawUrl, isM4a, bitrate))
+                }
+                val sorted = if (preferM4a) {
+                    audioItems.sortedWith(compareByDescending<Triple<String, Boolean, Int>> { it.second }.thenByDescending { it.third })
+                } else {
+                    audioItems.sortedByDescending { it.third }
+                }
+                sorted.firstOrNull { isStreamUrlReachable(it.first, OkHttpDownloader.USER_AGENT) }?.first
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Layer 4: Completely independent audio platform (SoundCloud via NewPipeExtractor).
+     */
+    private fun resolveViaSoundCloud(artist: String, title: String): ResolvedAudioStream? {
+        if (sourceConfigManager?.getConfig()?.soundcloudFallbackEnabled == false) return null
+        val query = "$artist $title".trim()
+        if (query.isBlank()) return null
+
+        return runCatching {
+            val scService = ServiceList.SoundCloud
+            val search = scService.getSearchExtractor(query)
+            search.fetchPage()
+            val items = search.initialPage.items
+                .filterIsInstance<StreamInfoItem>()
+                .filter { it.duration in 45..720 }
+                .take(4)
+
+            val normQuery = TitleCleaner.normalizeForMatching(query)
+            val bestItem = items.maxByOrNull { item ->
+                TitleCleaner.tokenOverlapScore(normQuery, "${item.uploaderName} ${item.name}")
+            } ?: return@runCatching null
+
+            val overlap = TitleCleaner.tokenOverlapScore(normQuery, "${bestItem.uploaderName} ${bestItem.name}")
+            if (overlap < 0.35) return@runCatching null
+
+            val info = StreamInfo.getInfo(scService, bestItem.url)
+            val audioUrl = info.audioStreams
+                .filter { it.isUrl && it.content.startsWith("http") }
+                .sortedByDescending { it.averageBitrate }
+                .firstOrNull { isStreamUrlReachable(it.content, OkHttpDownloader.USER_AGENT) }
+                ?.content ?: return@runCatching null
+
+            ResolvedAudioStream(
+                url = audioUrl,
+                userAgent = OkHttpDownloader.USER_AGENT,
+                sourceLabel = "SoundCloud"
+            )
+        }.getOrNull()
+    }
+
+    private fun extractAudioCandidatesFromFormats(
+        streamingData: JSONObject,
+        preferM4a: Boolean
+    ): List<String> {
+        val adaptive = streamingData.optJSONArray("adaptiveFormats")
+        val items = mutableListOf<Triple<String, Boolean, Int>>()
+        if (adaptive != null) {
+            for (i in 0 until adaptive.length()) {
+                val f = adaptive.optJSONObject(i) ?: continue
+                val mime = f.optString("mimeType", "")
+                if (!mime.startsWith("audio/", ignoreCase = true)) continue
+                val directUrl = f.optString("url", "").trim()
+                if (!directUrl.startsWith("http")) continue
+                val isM4a = mime.contains("mp4", ignoreCase = true) || mime.contains("m4a", ignoreCase = true)
+                val bitrate = f.optInt("bitrate", 0)
+                items.add(Triple(directUrl, isM4a, bitrate))
+            }
+        }
+        val sorted = if (preferM4a) {
+            items.sortedWith(compareByDescending<Triple<String, Boolean, Int>> { it.second }.thenByDescending { it.third })
+        } else {
+            // For streaming prefer 90-170 kbps M4A/Opus first, then highest bitrate
+            items.sortedWith(
+                compareByDescending<Triple<String, Boolean, Int>> { it.third in 90_000..175_000 }
+                    .thenByDescending { it.second }
+                    .thenByDescending { it.third }
+            )
+        }
+        return sorted.map { it.first }.distinct()
+    }
+
+    private fun isStreamUrlReachable(
+        url: String,
+        userAgent: String = OkHttpDownloader.USER_AGENT
+    ): Boolean {
         if (!url.startsWith("http")) return false
         return runCatching {
             val req = Request.Builder()
                 .url(url)
-                .header("User-Agent", OkHttpDownloader.USER_AGENT)
+                .header("User-Agent", userAgent)
                 .header("Range", "bytes=0-1")
                 .get()
                 .build()

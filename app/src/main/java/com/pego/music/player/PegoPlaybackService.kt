@@ -58,7 +58,7 @@ class PegoPlaybackService : MediaLibraryService(), MediaLibraryService.MediaLibr
         val extractorRepo = (application as PegoApp).container.extractorRepo
 
         val httpFactory = OkHttpDataSource.Factory(OkHttpDownloader.getInstance().client)
-            .setUserAgent(OkHttpDownloader.USER_AGENT)
+            .setDefaultRequestProperties(mapOf("User-Agent" to OkHttpDownloader.USER_AGENT))
 
         val cachedHttpFactory = CacheDataSource.Factory()
             .setCache(PegoMediaCache.getInstance(this))
@@ -75,7 +75,7 @@ class PegoPlaybackService : MediaLibraryService(), MediaLibraryService.MediaLibr
                 val title = uri.getQueryParameter("title").orEmpty()
                 val retry = uri.getQueryParameter("retry")?.toIntOrNull() ?: 0
 
-                val resolvedHttpUrl = runBlocking(Dispatchers.IO) {
+                val resolvedStream = runBlocking(Dispatchers.IO) {
                     val primaryUrl = if (sourceUrl.isNotBlank() && retry < 3) {
                         sourceUrl
                     } else {
@@ -88,20 +88,38 @@ class PegoPlaybackService : MediaLibraryService(), MediaLibraryService.MediaLibr
                     }
 
                     val primaryAttempt = runCatching {
-                        extractorRepo.resolveStreamingAudioUrl(primaryUrl, attempt = retry)
+                        extractorRepo.resolveStreamingAudioWithHeaders(
+                            videoUrl = primaryUrl,
+                            artist = artist,
+                            title = title,
+                            attempt = retry
+                        )
                     }.getOrNull()
 
-                    if (!primaryAttempt.isNullOrBlank()) {
+                    if (primaryAttempt != null && primaryAttempt.url.isNotBlank()) {
                         primaryAttempt
                     } else {
                         val altResults = extractorRepo.searchMusic("$artist $title", originalsOnly = false)
                         val altUrl = altResults.firstOrNull { it.sourceUrl != primaryUrl }?.sourceUrl
                             ?: altResults.firstOrNull()?.sourceUrl
                             ?: throw IllegalStateException("No se encontró audio alternativo para $title")
-                        extractorRepo.resolveStreamingAudioUrl(altUrl, attempt = 2)
+                        extractorRepo.resolveStreamingAudioWithHeaders(
+                            videoUrl = altUrl,
+                            artist = artist,
+                            title = title,
+                            attempt = 2
+                        )
                     }
                 }
-                dataSpec.withUri(Uri.parse(resolvedHttpUrl))
+                var updatedSpec = dataSpec
+                    .withUri(Uri.parse(resolvedStream.url))
+                    .withAdditionalHeaders(mapOf("User-Agent" to resolvedStream.userAgent))
+                if (retry > 0) {
+                    updatedSpec = updatedSpec.buildUpon()
+                        .setKey("retry_${retry}_${resolvedStream.url.hashCode()}")
+                        .build()
+                }
+                updatedSpec
             } else {
                 dataSpec
             }

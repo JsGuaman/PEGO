@@ -27,12 +27,14 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -119,13 +121,24 @@ class MainActivity : ComponentActivity() {
                 var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
                 var isDownloadingUpdate by remember { mutableStateOf(false) }
                 var updateDownloadProgress by remember { mutableIntStateOf(0) }
+                var showAppSettingsDialog by remember { mutableStateOf(false) }
+                var isCheckingUpdate by remember { mutableStateOf(false) }
+                var updateCheckMessage by remember { mutableStateOf<String?>(null) }
+                var isSyncingSources by remember { mutableStateOf(false) }
+                var sourcesStatus by remember {
+                    mutableStateOf((application as PegoApp).container.audioSourceConfigManager.getStatus())
+                }
                 val uiScope = rememberCoroutineScope()
 
                 val snackbarHostState = remember { SnackbarHostState() }
 
                 LaunchedEffect(Unit) {
-                    val updater = (application as PegoApp).container.updateManager
-                    availableUpdate = updater.checkForUpdate(force = false)
+                    val container = (application as PegoApp).container
+                    launch {
+                        container.audioSourceConfigManager.syncIfNeeded(force = false)
+                        sourcesStatus = container.audioSourceConfigManager.getStatus()
+                    }
+                    availableUpdate = container.updateManager.checkForUpdate(force = false)
                 }
 
                 val searchState by viewModel.mergedSearchState.collectAsState()
@@ -240,6 +253,11 @@ class MainActivity : ComponentActivity() {
                                 onArtistClick = viewModel::openArtistPage,
                                 onOpenJarvis = {
                                     startActivity(Intent(this@MainActivity, JarvisAssistantActivity::class.java))
+                                },
+                                onOpenAppSettings = {
+                                    sourcesStatus = (application as PegoApp).container.audioSourceConfigManager.getStatus()
+                                    updateCheckMessage = null
+                                    showAppSettingsDialog = true
                                 }
                             )
 
@@ -405,6 +423,118 @@ class MainActivity : ComponentActivity() {
                         onSearchInternet = { q -> viewModel.searchCoversFromInternet(q) },
                         onApplyUrl = { url -> viewModel.applyCoverFromUrl(syncedTarget, url) },
                         onApplyGalleryUri = { uri -> viewModel.applyCoverFromGalleryUri(syncedTarget, uri) }
+                    )
+                }
+
+                if (showAppSettingsDialog) {
+                    val container = (application as PegoApp).container
+                    AlertDialog(
+                        onDismissRequest = { showAppSettingsDialog = false },
+                        containerColor = PegoSurface,
+                        title = {
+                            Text(
+                                text = "PEGO v${BuildConfig.VERSION_NAME}",
+                                fontWeight = FontWeight.Bold
+                            )
+                        },
+                        text = {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Actualizaciones de la app",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Comprueba nuevas versiones firmadas en GitHub Releases sin perder tus playlists ni descargas.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PegoTextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Button(
+                                    enabled = !isCheckingUpdate,
+                                    onClick = {
+                                        isCheckingUpdate = true
+                                        updateCheckMessage = null
+                                        uiScope.launch {
+                                            val found = container.updateManager.checkForUpdate(force = true)
+                                            isCheckingUpdate = false
+                                            if (found != null) {
+                                                showAppSettingsDialog = false
+                                                availableUpdate = found
+                                            } else {
+                                                updateCheckMessage = "Ya tienes la última versión (v${BuildConfig.VERSION_NAME})."
+                                            }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = PegoGreen,
+                                        contentColor = Color.Black
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (isCheckingUpdate) "Buscando..." else "Buscar actualizaciones",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                updateCheckMessage?.let { msg ->
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PegoGreen
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(14.dp))
+                                HorizontalDivider(color = Color(0xFF2E2E2E))
+                                Spacer(modifier = Modifier.height(14.dp))
+
+                                Text(
+                                    text = "Fuentes de audio (Anti-Source Error)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = "Lista diaria: ${sourcesStatus.updatedAt}\n" +
+                                        "InnerTube: ${sourcesStatus.verifiedInnertubeCount}/${sourcesStatus.innertubeCount} verificados\n" +
+                                        "Piped: ${sourcesStatus.pipedCount} · Invidious: ${sourcesStatus.invidiousCount}\n" +
+                                        "Respaldo SoundCloud: ${if (sourcesStatus.soundcloudEnabled) "Activo" else "Inactivo"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PegoTextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    enabled = !isSyncingSources,
+                                    onClick = {
+                                        isSyncingSources = true
+                                        uiScope.launch {
+                                            val ok = container.audioSourceConfigManager.syncIfNeeded(force = true)
+                                            sourcesStatus = container.audioSourceConfigManager.getStatus()
+                                            isSyncingSources = false
+                                            updateCheckMessage = if (ok) {
+                                                "Fuentes de audio sincronizadas (${sourcesStatus.updatedAt})."
+                                            } else {
+                                                "Usando lista local de fuentes (${sourcesStatus.updatedAt})."
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (isSyncingSources) "Sincronizando..." else "Actualizar fuentes ahora",
+                                        color = PegoGreen
+                                    )
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showAppSettingsDialog = false }) {
+                                Text("Cerrar", color = PegoTextSecondary)
+                            }
+                        }
                     )
                 }
 

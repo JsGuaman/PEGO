@@ -9,6 +9,7 @@ import com.pego.music.core.network.OkHttpDownloader
 import com.pego.music.core.update.AppUpdateManager
 import com.pego.music.data.audio.AudioTrimmer
 import com.pego.music.data.download.DownloadOrchestrator
+import com.pego.music.data.extractor.AudioSourceConfigManager
 import com.pego.music.data.extractor.YouTubeExtractorRepository
 import com.pego.music.data.local.LocalLibraryScanner
 import com.pego.music.data.local.PegoDatabase
@@ -27,7 +28,8 @@ class AppContainer(context: Context) {
     val httpClient: OkHttpClient = OkHttpDownloader.getInstance().client
     val database: PegoDatabase = PegoDatabase.getInstance(appContext)
     val localLibraryScanner = LocalLibraryScanner(appContext, database.pegoDao())
-    val extractorRepo = YouTubeExtractorRepository()
+    val audioSourceConfigManager = AudioSourceConfigManager(appContext, httpClient)
+    val extractorRepo = YouTubeExtractorRepository(audioSourceConfigManager)
     val metadataEnricher = MetadataEnricher(httpClient)
     val lyricsRepository = LyricsRepository(httpClient)
     val recommendationEngine = RecommendationEngine(httpClient, extractorRepo)

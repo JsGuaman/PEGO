@@ -1,0 +1,4 @@
+- Motor Anti-Source Error de 4 capas: NewPipe + clientes InnerTube rotativos (ANDROID/IOS/ANDROID_VR) + instancias Piped/Invidious verificadas diariamente + respaldo independiente en SoundCloud
+- Actualización diaria automática de fuentes de audio vía GitHub Actions (sin esperar nuevo APK)
+- User-Agent exacto por fuente en reproducción y descargas para evitar errores HTTP 403
+- Nuevo botón de configuración en Inicio con "Buscar actualizaciones" manual y estado en vivo de fuentes de audio

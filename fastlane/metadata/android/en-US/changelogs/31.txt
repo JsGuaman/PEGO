@@ -1,0 +1,4 @@
+- 4-layer Anti-Source Error audio engine: NewPipe + rotating InnerTube clients (ANDROID/IOS/ANDROID_VR) + daily health-checked Piped/Invidious instances + independent SoundCloud fallback
+- Automatic daily audio source health updates via GitHub Actions (zero APK rebuild needed)
+- Exact per-source User-Agent headers for ExoPlayer streaming and downloads to prevent HTTP 403 errors
+- New Home settings button with manual "Check for updates" and live audio sources status

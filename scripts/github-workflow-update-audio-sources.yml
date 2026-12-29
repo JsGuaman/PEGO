@@ -1,0 +1,37 @@
+name: Daily Audio Sources Health Check
+
+on:
+  schedule:
+    # Runs every day at 04:00 UTC (23:00 ECT / PET / COT)
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-audio-sources:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Probe InnerTube, Piped & Invidious audio sources
+        run: python3 scripts/update_audio_sources.py
+
+      - name: Commit & push updated audio_sources.json
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add config/audio_sources.json app/src/main/assets/audio_sources.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore(sources): daily health check & update of audio sources [skip ci]"
+            git push
+          fi

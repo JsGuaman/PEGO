@@ -109,13 +109,18 @@ class DownloadWorker(
                     Triple(meta, acceptedCoverUrl, acceptedCoverFile) to lyricsDeferred.await()
                 }
 
-                val streamUrl = container.extractorRepo.resolveBestM4aAudioUrl(sourceUrl)
+                val resolvedAudio = container.extractorRepo.resolveBestDownloadAudioWithHeaders(
+                    videoUrl = sourceUrl,
+                    artist = rawArtist,
+                    title = rawTitle
+                )
 
                 val audioTarget = File(applicationContext.cacheDir, "dl_$trackId.m4a")
                 tempAudioFile = audioTarget
                 downloadAudioFast(
                     client = container.httpClient,
-                    url = streamUrl,
+                    url = resolvedAudio.url,
+                    userAgent = resolvedAudio.userAgent,
                     destFile = audioTarget
                 ) { progress ->
                     val scaled = 5 + (progress * 75 / 100)
@@ -166,12 +171,13 @@ class DownloadWorker(
     private suspend fun downloadAudioFast(
         client: OkHttpClient,
         url: String,
+        userAgent: String,
         destFile: File,
         onProgress: suspend (Int) -> Unit
     ) = withContext(Dispatchers.IO) {
         val probeRequest = Request.Builder()
             .url(url)
-            .header("User-Agent", OkHttpDownloader.USER_AGENT)
+            .header("User-Agent", userAgent)
             .header("Range", "bytes=0-0")
             .get()
             .build()
@@ -190,6 +196,7 @@ class DownloadWorker(
                 downloadInParallelChunks(
                     client = client,
                     url = url,
+                    userAgent = userAgent,
                     destFile = destFile,
                     totalBytes = totalBytes,
                     onProgress = onProgress
@@ -209,6 +216,7 @@ class DownloadWorker(
     private suspend fun downloadInParallelChunks(
         client: OkHttpClient,
         url: String,
+        userAgent: String,
         destFile: File,
         totalBytes: Long,
         onProgress: suspend (Int) -> Unit
@@ -245,6 +253,7 @@ class DownloadWorker(
                         downloadChunkWithRetry(
                             client = client,
                             url = url,
+                            userAgent = userAgent,
                             range = range,
                             fileChannel = fileChannel,
                             downloadedCounter = downloadedCounter
@@ -262,6 +271,7 @@ class DownloadWorker(
     private fun downloadChunkWithRetry(
         client: OkHttpClient,
         url: String,
+        userAgent: String,
         range: ByteRange,
         fileChannel: FileChannel,
         downloadedCounter: AtomicLong
@@ -272,7 +282,7 @@ class DownloadWorker(
             try {
                 val request = Request.Builder()
                     .url(url)
-                    .header("User-Agent", OkHttpDownloader.USER_AGENT)
+                    .header("User-Agent", userAgent)
                     .header("Range", "bytes=${range.start}-${range.end}")
                     .get()
                     .build()
