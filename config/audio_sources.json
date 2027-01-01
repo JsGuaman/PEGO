@@ -1,36 +1,9 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-31T12:01:56Z",
+  "updated_at": "2027-01-01T12:24:43Z",
   "probe_video_id": "dQw4w9WgXcQ",
   "soundcloud_fallback_enabled": true,
   "innertube_clients": [
-    {
-      "name": "IOS",
-      "client_name": "IOS",
-      "client_version": "20.10.4",
-      "client_id": "5",
-      "user_agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-      "device_make": "Apple",
-      "device_model": "iPhone16,2",
-      "os_name": "iPhone",
-      "os_version": "18.3.2.22D82",
-      "enabled": true,
-      "verified": true,
-      "latency_ms": 313
-    },
-    {
-      "name": "ANDROID",
-      "client_name": "ANDROID",
-      "client_version": "20.10.38",
-      "client_id": "3",
-      "user_agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-      "os_name": "Android",
-      "os_version": "14",
-      "android_sdk_version": 34,
-      "enabled": true,
-      "verified": true,
-      "latency_ms": 322
-    },
     {
       "name": "ANDROID_VR",
       "client_name": "ANDROID_VR",
@@ -44,7 +17,34 @@
       "android_sdk_version": 32,
       "enabled": true,
       "verified": true,
-      "latency_ms": 325
+      "latency_ms": 320
+    },
+    {
+      "name": "IOS",
+      "client_name": "IOS",
+      "client_version": "20.10.4",
+      "client_id": "5",
+      "user_agent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+      "device_make": "Apple",
+      "device_model": "iPhone16,2",
+      "os_name": "iPhone",
+      "os_version": "18.3.2.22D82",
+      "enabled": true,
+      "verified": true,
+      "latency_ms": 322
+    },
+    {
+      "name": "ANDROID",
+      "client_name": "ANDROID",
+      "client_version": "20.10.38",
+      "client_id": "3",
+      "user_agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+      "os_name": "Android",
+      "os_version": "14",
+      "android_sdk_version": 34,
+      "enabled": true,
+      "verified": true,
+      "latency_ms": 322
     },
     {
       "name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -76,19 +76,19 @@
       "url": "https://pipedapi.reallyaweso.me",
       "region": "GL",
       "verified": false,
-      "latency_ms": 336
+      "latency_ms": 545
     },
     {
       "url": "https://pipedapi.ducks.party",
       "region": "DE",
       "verified": false,
-      "latency_ms": 565
+      "latency_ms": 616
     },
     {
       "url": "https://api.piped.private.coffee",
       "region": "AT",
       "verified": false,
-      "latency_ms": 1035
+      "latency_ms": 4933
     },
     {
       "url": "https://pipedapi.kavin.rocks",
@@ -114,7 +114,7 @@
       "url": "https://yt.chocolatemoo53.com",
       "region": "US",
       "verified": true,
-      "latency_ms": 1188
+      "latency_ms": 1977
     },
     {
       "url": "https://inv.nadeko.net",
