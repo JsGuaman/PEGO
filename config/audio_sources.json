@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2027-01-01T12:24:43Z",
+  "updated_at": "2027-01-02T11:13:52Z",
   "probe_video_id": "dQw4w9WgXcQ",
   "soundcloud_fallback_enabled": true,
   "innertube_clients": [
@@ -17,7 +17,7 @@
       "android_sdk_version": 32,
       "enabled": true,
       "verified": true,
-      "latency_ms": 320
+      "latency_ms": 215
     },
     {
       "name": "IOS",
@@ -31,7 +31,7 @@
       "os_version": "18.3.2.22D82",
       "enabled": true,
       "verified": true,
-      "latency_ms": 322
+      "latency_ms": 229
     },
     {
       "name": "ANDROID",
@@ -44,7 +44,7 @@
       "android_sdk_version": 34,
       "enabled": true,
       "verified": true,
-      "latency_ms": 322
+      "latency_ms": 238
     },
     {
       "name": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -76,19 +76,19 @@
       "url": "https://pipedapi.reallyaweso.me",
       "region": "GL",
       "verified": false,
-      "latency_ms": 545
+      "latency_ms": 373
     },
     {
       "url": "https://pipedapi.ducks.party",
       "region": "DE",
       "verified": false,
-      "latency_ms": 616
+      "latency_ms": 675
     },
     {
       "url": "https://api.piped.private.coffee",
       "region": "AT",
       "verified": false,
-      "latency_ms": 4933
+      "latency_ms": 914
     },
     {
       "url": "https://pipedapi.kavin.rocks",
@@ -114,7 +114,13 @@
       "url": "https://yt.chocolatemoo53.com",
       "region": "US",
       "verified": true,
-      "latency_ms": 1977
+      "latency_ms": 1420
+    },
+    {
+      "url": "https://invidious.f5.si",
+      "region": "JP",
+      "verified": false,
+      "latency_ms": 271
     },
     {
       "url": "https://inv.nadeko.net",
@@ -131,12 +137,6 @@
     {
       "url": "https://invidious.nerdvpn.de",
       "region": "UA",
-      "verified": false,
-      "latency_ms": 9999
-    },
-    {
-      "url": "https://invidious.f5.si",
-      "region": "JP",
       "verified": false,
       "latency_ms": 9999
     },
